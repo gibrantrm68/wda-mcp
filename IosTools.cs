@@ -1,0 +1,304 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+
+[McpServerToolType]
+public static class IosTools
+{
+    [McpServerTool(Name = "ios_status", ReadOnly = true)]
+    [Description("Estado de WebDriverAgent en el iPhone (versión WDA, versión iOS, si está listo), la app en primer plano (bundleId, pid) " +
+                 "y la sesión WDA activa con sus settings. Úsala primero para comprobar que el iPhone responde.")]
+    public static async Task<string> Status(WdaClient wda, CancellationToken ct)
+    {
+        var status = await wda.GetAsync("/status", ct);
+        var activeApp = await wda.GetAsync("/wda/activeAppInfo", ct);
+        var settings = await wda.SessionAsync(HttpMethod.Get, "/appium/settings", ct: ct);
+
+        return new JsonObject
+        {
+            ["status"] = status,
+            ["activeApp"] = activeApp,
+            ["session"] = new JsonObject
+            {
+                ["id"] = await wda.EnsureSessionAsync(ct),
+                ["waitForIdleTimeout"] = settings?["waitForIdleTimeout"]?.DeepClone(),
+                ["snapshotMaxDepth"] = settings?["snapshotMaxDepth"]?.DeepClone(),
+            },
+        }.ToJsonString();
+    }
+
+    [McpServerTool(Name = "ios_screenshot", ReadOnly = true)]
+    [Description("Captura de pantalla actual del iPhone (PNG). La imagen viene escalada a PUNTOS de iOS: " +
+                 "un píxel de la imagen = un punto, así que sus coordenadas (x, y) sirven tal cual para ios_tap e ios_swipe.")]
+    public static async Task<ImageContentBlock> Screenshot(WdaClient wda, CancellationToken ct)
+    {
+        // WDA devuelve el PNG en píxeles reales y en base64: {"value": "iVBORw0KGgo..."}
+        var base64 = (await wda.GetAsync("/screenshot", ct))?.GetValue<string>()
+            ?? throw new McpException("WDA no devolvió la captura.");
+
+        // Tamaño de la PANTALLA en puntos (extensión WDA). No usamos /window/size (W3C) porque mide la
+        // ventana de la app, que en iPad con Split View / Stage Manager es más chica que la captura.
+        var screen = (await wda.SessionAsync(HttpMethod.Get, "/wda/screen", ct: ct))?["screenSize"]
+            ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
+        int width = (int)screen["width"]!.GetValue<double>(), height = (int)screen["height"]!.GetValue<double>();
+
+        using var input = new MemoryStream(Convert.FromBase64String(base64));
+        using var source = new Bitmap(input);
+
+        // WDA 13.1.3 ya entrega la captura girada según la orientación (verificado con Safari en horizontal).
+        // Si otra versión no lo hiciera: error claro, nunca una imagen deformada que lleve a taps equivocados.
+        if ((source.Width > source.Height) != (width > height))
+            throw new McpException($"La captura ({source.Width}x{source.Height} px) y la pantalla ({width}x{height} pt) " +
+                                   "no tienen la misma orientación; no se puede escalar a puntos.");
+
+        return ImageContentBlock.FromBytes(Resize(source, width, height), "image/png"); // el SDK lo codifica en base64
+    }
+
+    [McpServerTool(Name = "ios_ui_tree", ReadOnly = true)]
+    [Description("Lista los elementos EN PANTALLA de la app actual, uno por línea: Tipo \"label\" name=\"...\" value=\"...\" @x,y,ancho,alto. " +
+                 "label = texto visible; name = accessibility id (AutomationId en MAUI); bounds en PUNTOS, las mismas coordenadas " +
+                 "que ios_screenshot e ios_tap. Úsala para encontrar elementos por name/label antes de tocarlos. " +
+                 "LIMITACIÓN: descarta lo que está fuera de pantalla, pero NO lo tapado por popups, modales o el teclado; " +
+                 "si sospechas un overlay, confírmalo con ios_screenshot antes de tocar.")]
+    public static async Task<string> UiTree(WdaClient wda, CancellationToken ct)
+    {
+        // Calcular "visible" es lo caro en WDA: en el calendario de Eventos, 31 s con él vs 0.7 s sin él.
+        // Lo excluimos y deducimos la visibilidad por bounds en SummarizeTree.
+        var xml = (await wda.SessionAsync(HttpMethod.Get, "/source?excluded_attributes=visible,accessible", ct: ct))?.GetValue<string>()
+            ?? throw new McpException("WDA no devolvió el árbol de la pantalla.");
+        return SummarizeTree(xml);
+    }
+
+    [McpServerTool(Name = "ios_tap")]
+    [Description("Toca la pantalla del iPhone como un dedo. Dos formas: (x, y) en PUNTOS, tal cual salen de ios_screenshot o ios_ui_tree; " +
+                 "o name (accessibility id exacto) / label (texto visible, basta una parte): se toca el centro del primer elemento EN PANTALLA que coincida.")]
+    public static async Task<string> Tap(WdaClient wda,
+        [Description("X en puntos.")] double? x = null,
+        [Description("Y en puntos.")] double? y = null,
+        [Description("Accessibility id exacto (AutomationId en MAUI).")] string? name = null,
+        [Description("Texto visible del elemento; basta con una parte.")] string? label = null,
+        CancellationToken ct = default)
+    {
+        var target = "coordenadas";
+        if (name is not null || label is not null)
+        {
+            var r = await FindOnScreenAsync(wda, name, label, ct);
+            (x, y) = (r.CenterX, r.CenterY);
+            target = name is not null ? $"name=\"{name}\"" : $"label~\"{label}\"";
+        }
+        if (x is null || y is null) throw new McpException("Da x e y, o name, o label.");
+        int px = (int)Math.Round(x.Value), py = (int)Math.Round(y.Value);   // W3C exige enteros
+
+        // Dedo: va a (x,y), baja, espera 50 ms (un toque real no dura 0 ms) y sube.
+        await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up);
+        return $"Toqué {target} en ({px},{py}).";
+    }
+
+    [McpServerTool(Name = "ios_swipe")]
+    [Description("Desliza un dedo de (x1,y1) a (x2,y2), en PUNTOS. Para hacer scroll, desliza en sentido CONTRARIO al contenido que quieres ver " +
+                 "(para ver lo de abajo: de abajo hacia arriba). duration_ms: ~300 = scroll normal con inercia; 800-1500 = arrastre lento y preciso, sin inercia. " +
+                 "FILAS DE LISTAS/GRIDS: un swipe horizontal CORTO (~150-180 pt) solo REVELA las acciones ocultas de la fila; uno LARGO (casi todo el ancho) " +
+                 "puede EJECUTAR la acción directamente (full swipe). Para descubrir acciones usa el corto y luego ios_ui_tree. " +
+                 "El árbol nunca anuncia gestos: si un swipe no produce cambios, prueba otra variante (más corto, otro punto de inicio) antes de concluir que no hay.")]
+    public static async Task<string> Swipe(WdaClient wda,
+        [Description("X inicial en puntos.")] double x1,
+        [Description("Y inicial en puntos.")] double y1,
+        [Description("X final en puntos.")] double x2,
+        [Description("Y final en puntos.")] double y2,
+        [Description("Duración del movimiento en ms (default 300).")] int duration_ms = 300,
+        CancellationToken ct = default)
+    {
+        int ax = (int)Math.Round(x1), ay = (int)Math.Round(y1), bx = (int)Math.Round(x2), by = (int)Math.Round(y2);
+        // Apoyar, quedarse quieto 100 ms (si arranca a moverse en el mismo instante, algunos controles no reconocen
+        // el inicio del arrastre), moverse en duration_ms y levantar.
+        await FingerAsync(wda, ct, Move(ax, ay, 0), Down, Pause(100), Move(bx, by, duration_ms), Up);
+        return $"Deslicé de ({ax},{ay}) a ({bx},{by}) en {duration_ms} ms.";
+    }
+
+    [McpServerTool(Name = "ios_input_text")]
+    [Description("Escribe texto en un campo. Con name (accessibility id) o label, primero toca ese campo para enfocarlo; sin ellos escribe en el campo que ya tiene el foco. " +
+                 "clear=true borra el contenido antes de escribir. Devuelve el valor final del campo (la app puede transformarlo, ej. a MAYÚSCULAS). " +
+                 "AUTOCOMPLETES: escribir solo filtra; luego lee ios_ui_tree y toca la sugerencia con ios_tap (hasta entonces el valor no cuenta como elegido " +
+                 "y otros campos pueden seguir deshabilitados). " +
+                 "OJO: el teclado queda abierto y TAPA la mitad inferior de la pantalla (ios_ui_tree sigue listando lo de debajo); " +
+                 "para cerrarlo toca un texto/etiqueta fuera de los campos antes de tocar botones de abajo.")]
+    public static async Task<string> InputText(WdaClient wda,
+        [Description("Texto a escribir (puede ser vacío con clear=true para solo borrar).")] string text,
+        [Description("Accessibility id del campo (AutomationId en MAUI, ej. campo_cliente).")] string? name = null,
+        [Description("Texto visible del campo; basta con una parte.")] string? label = null,
+        [Description("Borrar el contenido actual antes de escribir.")] bool clear = false,
+        CancellationToken ct = default)
+    {
+        // El name de MAUI lo lleva un contenedor "Other" que envuelve al TextField real: /clear sobre el contenedor
+        // responde OK pero NO borra. El elemento con el foco (/element/active) siempre es el campo real.
+        string? id;
+        if (name is not null || label is not null)
+        {
+            var field = await FindOnScreenAsync(wda, name, label, ct);
+            await FingerAsync(wda, ct, Move((int)Math.Round(field.CenterX), (int)Math.Round(field.CenterY), 0), Down, Pause(50), Up);
+
+            // iOS mueve el foco unos instantes DESPUÉS del toque; si escribimos ya, va al campo anterior (visto en vivo).
+            // Esperamos a que el campo enfocado esté dentro del recuadro del que tocamos.
+            for (var tries = 0; ; tries++)
+            {
+                id = await ActiveIdAsync(wda, ct);
+                if (id is not null && field.Contains(await RectAsync(wda, id, ct))) break;
+                if (tries == 10) throw new McpException("Toqué el campo pero no recibió el foco en 2 s (¿no es editable, o lo tapa el teclado/un popup?).");
+                await Task.Delay(200, ct);
+            }
+        }
+        else id = await ActiveIdAsync(wda, ct)
+            ?? throw new McpException("Ningún campo tiene el foco: da name/label del campo, o tócalo antes con ios_tap.");
+
+        if (clear) await wda.SessionAsync(HttpMethod.Post, $"/element/{id}/clear", new JsonObject(), ct);
+        if (text != "") await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(text) }, ct);
+
+        var value = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        return $"El campo ahora dice: \"{value}\"";
+    }
+
+    // Regla 3: todos los gestos son W3C Actions con UN dedo (pointer touch), coordenadas relativas a la pantalla.
+    static Task FingerAsync(WdaClient wda, CancellationToken ct, params JsonObject[] steps) =>
+        wda.SessionAsync(HttpMethod.Post, "/actions", new JsonObject
+        {
+            ["actions"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "pointer",
+                ["id"] = "dedo1",
+                ["parameters"] = new JsonObject { ["pointerType"] = "touch" },
+                ["actions"] = new JsonArray(steps),
+            }),
+        }, ct: ct);
+
+    static JsonObject Move(int x, int y, int ms) =>
+        new() { ["type"] = "pointerMove", ["duration"] = ms, ["x"] = x, ["y"] = y, ["origin"] = "viewport" };
+    static JsonObject Pause(int ms) => new() { ["type"] = "pause", ["duration"] = ms };
+    static JsonObject Down => new() { ["type"] = "pointerDown", ["button"] = 0 };   // propiedad: objeto NUEVO en cada uso
+    static JsonObject Up => new() { ["type"] = "pointerUp", ["button"] = 0 };
+
+    /// <summary>Recuadro del primer elemento que coincide Y cuyo centro está en pantalla
+    /// (ej. el calendario trae 3 "lunes 14": el del mes visible y los de los meses vecinos, fuera de pantalla).</summary>
+    static async Task<Rect> FindOnScreenAsync(WdaClient wda, string? name, string? label, CancellationToken ct)
+    {
+        // Regla 4: búsqueda nativa de WDA, sin bajar el árbol completo.
+        var query = name is not null
+            ? new JsonObject { ["using"] = "accessibility id", ["value"] = name }
+            : new JsonObject { ["using"] = "predicate string", ["value"] = $"label CONTAINS '{label!.Replace("'", "\\'")}'" };
+        var found = await wda.SessionAsync(HttpMethod.Post, "/elements", query, ct) as JsonArray ?? [];
+
+        var screen = (await wda.SessionAsync(HttpMethod.Get, "/wda/screen", ct: ct))?["screenSize"]
+            ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
+        double sw = screen["width"]!.GetValue<double>(), sh = screen["height"]!.GetValue<double>();
+
+        foreach (var el in found)
+        {
+            // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
+            var r = await RectAsync(wda, el?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>(), ct);
+            if (r.CenterX >= 0 && r.CenterX <= sw && r.CenterY >= 0 && r.CenterY <= sh) return r;
+        }
+        throw new McpException(found.Count == 0
+            ? $"Ningún elemento coincide con {query["using"]} = {query["value"]}."
+            : $"{found.Count} elemento(s) coinciden con {query["value"]}, pero ninguno está en pantalla; usa ios_swipe para llegar a él.");
+    }
+
+    // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
+    static async Task<string?> ActiveIdAsync(WdaClient wda, CancellationToken ct) =>
+        (await wda.SessionAsync(HttpMethod.Get, "/element/active", ct: ct))?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>();
+
+    static async Task<Rect> RectAsync(WdaClient wda, string? id, CancellationToken ct)
+    {
+        var r = await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/rect", ct: ct)
+            ?? throw new McpException("WDA no devolvió la posición del elemento.");
+        return new(r["x"]!.GetValue<double>(), r["y"]!.GetValue<double>(), r["width"]!.GetValue<double>(), r["height"]!.GetValue<double>());
+    }
+
+    readonly record struct Rect(double X, double Y, double W, double H)
+    {
+        public double CenterX => X + W / 2;
+        public double CenterY => Y + H / 2;
+        public bool Contains(Rect o) => o.CenterX >= X && o.CenterX <= X + W && o.CenterY >= Y && o.CenterY <= Y + H;
+    }
+
+    // Tipos que se pueden tocar o editar aunque no tengan texto (ej. un botón solo con icono).
+    static readonly HashSet<string> InteractiveTypes =
+        ["Button", "TextField", "SecureTextField", "TextView", "SearchField", "Switch", "Slider",
+         "Cell", "Link", "SegmentedControl", "Stepper", "Picker", "PickerWheel", "Toggle"];
+
+    /// <summary>XML de /source (decenas de KB) -> una línea por elemento útil (pocos KB).</summary>
+    static string SummarizeTree(string xml)
+    {
+        var app = XElement.Parse(xml);
+        double screenW = Num(app, "width"), screenH = Num(app, "height");
+        var lines = new List<string>();
+        var seen = new HashSet<string>();
+        Walk(app, 0, 0, screenW, screenH);
+
+        return $"{(string?)app.Attribute("name")} ({(string?)app.Attribute("bundleId")}), " +
+               $"pantalla {screenW}x{screenH} pt, {lines.Count} elementos:\n" + string.Join('\n', lines);
+
+        // (left, top, right, bottom) = zona visible heredada: la pantalla recortada por cada ancestro.
+        void Walk(XElement parent, double left, double top, double right, double bottom)
+        {
+            foreach (var e in parent.Elements())
+            {
+                double x = Num(e, "x"), y = Num(e, "y"), w = Num(e, "width"), h = Num(e, "height");
+
+                // Regla 1: un contenedor de 0x0 oculta TODO lo que tiene dentro (ej. las capas
+                // ocultas del calendario DevExpress). Se poda el subárbol completo.
+                if (w <= 0 || h <= 0) continue;
+
+                var type = ((string?)e.Attribute("type") ?? e.Name.LocalName).Replace("XCUIElementType", "");
+                var name = (string?)e.Attribute("name") ?? "";
+                var label = (string?)e.Attribute("label") ?? "";
+                var value = (string?)e.Attribute("value") ?? "";
+                if (name.StartsWith("XCUIElementType")) name = "";             // WDA pone el tipo como name si no hay uno
+
+                // Contenedores vacíos (los cientos de "Other" anidados de MAUI) no le sirven al agente.
+                var useful = name != "" || label != "" || value != "" || InteractiveTypes.Contains(type);
+
+                // Regla 2: el centro (justo donde tocaría ios_tap) debe caer en la zona visible: la pantalla
+                // recortada por TODOS sus ancestros. Así un ScrollView oculta lo que quedó bajo el encabezado,
+                // y salen las páginas vecinas de carruseles. Validado contra visible=true de WDA: 0 diferencias.
+                double cx = x + w / 2, cy = y + h / 2;
+                if (useful && cx >= left && cx <= right && cy >= top && cy <= bottom)
+                {
+                    var line = new StringBuilder(type);
+                    if (label != "") line.Append($" \"{label}\"");
+                    if (name != "" && name != label) line.Append($" name=\"{name}\"");
+                    if (value != "" && value != label) line.Append($" value=\"{value}\"");
+                    line.Append($" @{x},{y},{w},{h}");
+
+                    // Regla 3: iOS a veces repite elementos idénticos.
+                    if (seen.Add(line.ToString())) lines.Add(line.ToString());
+                }
+
+                Walk(e, Math.Max(left, x), Math.Max(top, y), Math.Min(right, x + w), Math.Min(bottom, y + h));
+            }
+        }
+    }
+
+    static double Num(XElement e, string attribute) =>
+        double.TryParse((string?)e.Attribute(attribute), CultureInfo.InvariantCulture, out var v) ? v : 0;
+
+    /// <summary>Redimensiona la imagen y la devuelve como PNG (ej. 828x1792 px @2x -> 414x896 puntos).</summary>
+    static byte[] Resize(Bitmap source, int width, int height)
+    {
+        using var target = new Bitmap(width, height);
+        using (var g = Graphics.FromImage(target))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;   // suaviza al reducir (texto legible)
+            g.DrawImage(source, 0, 0, width, height);
+        }
+        using var output = new MemoryStream();
+        target.Save(output, ImageFormat.Png);
+        return output.ToArray();
+    }
+}
