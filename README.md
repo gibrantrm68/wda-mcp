@@ -18,14 +18,19 @@ Claude Code ──stdio (JSON-RPC)──> wda-mcp.exe ──HTTP (W3C WebDriver)
 
 ## Compilar y registrar
 
+Claude Code usa una copia **publicada** en `publish\`, separada de `bin\`:
+
 ```powershell
-dotnet build
-claude mcp add wda-mcp --scope user -e WDA_URL=http://127.0.0.1:8100 -- "<ruta>\bin\Debug\net10.0-windows\wda-mcp.exe"
+dotnet publish -c Release -o publish
+claude mcp add wda-mcp --scope user -e WDA_URL=http://127.0.0.1:8100 -- "<ruta>\publish\wda-mcp.exe"
 ```
 
 Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conectado con 6 tools.
 
-> Mientras una sesión de Claude Code tenga el servidor abierto, el `.exe` está bloqueado y `dotnet build` falla: cierra la sesión o desconéctalo desde `/mcp` antes de recompilar.
+¿Por qué dos copias? Mientras una sesión de Claude Code tenga el servidor abierto, Windows bloquea su `.exe`. Con la copia en `publish\`, `dotnet build` (que escribe en `bin\`) nunca choca con Claude Code:
+
+1. Edita y prueba con `dotnet build` / `--summarize` / `manual-test.jsonl` cuanto quieras.
+2. Cuando esté listo, cierra las sesiones de Claude Code (o desconecta `wda-mcp` en `/mcp`), vuelve a correr `dotnet publish -c Release -o publish` y abre una sesión nueva.
 
 ### Variables de entorno
 
@@ -75,6 +80,7 @@ Las tres primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el
 `manual-test.jsonl` trae los mensajes JSON-RPC de un cliente mínimo (`initialize` → `initialized` → `tools/list` → `tools/call ios_status`):
 
 ```powershell
+dotnet build
 & { Get-Content manual-test.jsonl; Start-Sleep 5 } | .\bin\Debug\net10.0-windows\wda-mcp.exe
 ```
 
