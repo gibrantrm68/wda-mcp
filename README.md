@@ -58,11 +58,14 @@ Las tres primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el
   3. Se quitan las líneas duplicadas.
 
   Coincidió con el `visible` de WDA en las pantallas probadas.
+- **Overlays:** los hijos de cada `Window` son capas en orden de dibujo; una capa posterior con contenido tapa lo que cae en su recuadro (popups, sheets, listas de autocompletado). El teclado vive en otra `Window` y tapa desde su borde hasta el fondo; se resume en una sola línea `Keyboard`. La cabecera indica cuántos elementos se omitieron por estar tapados.
+- **Modo de prueba sin iPhone:** `wda-mcp.exe --summarize pantalla.xml` imprime lo que devolvería `ios_ui_tree` para un XML de `/source` guardado.
 - **Texto:** en MAUI el AutomationId lo lleva un contenedor que envuelve al campo real, y `/clear` sobre ese contenedor responde OK sin borrar nada. Por eso `ios_input_text` trabaja sobre el elemento enfocado (`/element/active`) y, después de tocar, espera a que el foco llegue al campo, porque iOS lo mueve con retraso.
 
 ## Limitaciones conocidas
 
-- `ios_ui_tree` no detecta lo que está **tapado** por popups, modales o el teclado: esos elementos siguen apareciendo. Confírmalo con `ios_screenshot`.
+- La detección de overlays asume que una capa con contenido es opaca en todo su recuadro: un contenedor transparente de pantalla completa con algo pequeño (por ejemplo un toast) ocultaría la página de más. Confírmalo con `ios_screenshot`.
+- Con código de bloqueo, `/wda/unlock` enciende la pantalla pero no la desbloquea; para pruebas largas conviene poner el bloqueo automático en "Nunca".
 - Con el teclado abierto, el primer toque fuera de un campo puede solo cerrar el teclado.
 - El árbol nunca anuncia gestos: las acciones ocultas por swipe solo aparecen después de hacerlo. En filas de listas, un swipe corto revela las acciones y uno largo puede ejecutarlas.
 - WDA admite una sola sesión: si otra herramienta crea la suya, las dos se la van a ir quitando (este servidor la recrea sola).

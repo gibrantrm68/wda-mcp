@@ -66,8 +66,9 @@ public static class IosTools
     [Description("Lista los elementos EN PANTALLA de la app actual, uno por línea: Tipo \"label\" name=\"...\" value=\"...\" @x,y,ancho,alto. " +
                  "label = texto visible; name = accessibility id (AutomationId en MAUI); bounds en PUNTOS, las mismas coordenadas " +
                  "que ios_screenshot e ios_tap. Úsala para encontrar elementos por name/label antes de tocarlos. " +
-                 "LIMITACIÓN: descarta lo que está fuera de pantalla, pero NO lo tapado por popups, modales o el teclado; " +
-                 "si sospechas un overlay, confírmalo con ios_screenshot antes de tocar.")]
+                 "Omite lo que está fuera de pantalla y lo TAPADO por popups, sheets, listas desplegables o el teclado " +
+                 "(la cabecera dice cuántos se omitieron); el teclado abierto aparece como una sola línea Keyboard. " +
+                 "Si algo no cuadra con lo que esperas, confírmalo con ios_screenshot.")]
     public static async Task<string> UiTree(WdaClient wda, CancellationToken ct)
     {
         // Calcular "visible" es lo caro en WDA: en el calendario de Eventos, 31 s con él vs 0.7 s sin él.
@@ -79,7 +80,9 @@ public static class IosTools
 
     [McpServerTool(Name = "ios_tap")]
     [Description("Toca la pantalla del iPhone como un dedo. Dos formas: (x, y) en PUNTOS, tal cual salen de ios_screenshot o ios_ui_tree; " +
-                 "o name (accessibility id exacto) / label (texto visible, basta una parte): se toca el centro del primer elemento EN PANTALLA que coincida.")]
+                 "o name (accessibility id exacto) / label (texto visible, basta una parte): se toca el centro del primer elemento EN PANTALLA que coincida. " +
+                 "TECLADO: si está abierto (ios_ui_tree muestra elementos Key), el primer toque fuera de un campo puede SOLO cerrarlo sin llegar al botón; " +
+                 "ciérralo primero tocando un texto/etiqueta neutral, o verifica con ios_ui_tree que el toque tuvo efecto.")]
     public static async Task<string> Tap(WdaClient wda,
         [Description("X en puntos.")] double? x = null,
         [Description("Y en puntos.")] double? y = null,
@@ -233,57 +236,93 @@ public static class IosTools
          "Cell", "Link", "SegmentedControl", "Stepper", "Picker", "PickerWheel", "Toggle"];
 
     /// <summary>XML de /source (decenas de KB) -> una línea por elemento útil (pocos KB).</summary>
-    static string SummarizeTree(string xml)
+    internal static string SummarizeTree(string xml)
     {
         var app = XElement.Parse(xml);
         double screenW = Num(app, "width"), screenH = Num(app, "height");
         var lines = new List<string>();
         var seen = new HashSet<string>();
-        Walk(app, 0, 0, screenW, screenH);
+        var hidden = 0;
 
-        return $"{(string?)app.Attribute("name")} ({(string?)app.Attribute("bundleId")}), " +
-               $"pantalla {screenW}x{screenH} pt, {lines.Count} elementos:\n" + string.Join('\n', lines);
+        // Regla 4: el teclado vive en su propia Window y tapa desde su borde superior hasta el fondo de la pantalla.
+        var keyboard = app.Descendants().FirstOrDefault(e => Type(e) == "Keyboard");
+        Rect? keyboardCover = keyboard is null ? null : new(0, Num(keyboard, "y"), screenW, screenH - Num(keyboard, "y"));
+
+        // Regla 5: los hijos de cada Window son CAPAS en orden de dibujo (la última queda encima). Una capa posterior
+        // con contenido útil tapa lo que caiga dentro de su recuadro en las anteriores: popups y sheets (pantalla
+        // completa) y listas de autocompletado (una franja). Verificado con 3 overlays de Orangerie.
+        // ponytail: asume que una capa con contenido es opaca en TODO su recuadro; un contenedor transparente de
+        // pantalla completa con algo pequeño (ej. un toast) taparía la página de más. Si pasa, usar el recuadro de su contenido.
+        foreach (var window in app.Elements())
+        {
+            var layers = window.Elements().ToList();
+            for (var i = 0; i < layers.Count; i++)
+            {
+                var covers = layers.Skip(i + 1)
+                    .Where(l => l.Descendants().Any(d => IsUseful(d) && Num(d, "width") > 0 && Num(d, "height") > 0))
+                    .Select(RectOf).ToList();
+                if (keyboardCover is { } k && !keyboard!.Ancestors().Contains(window)) covers.Add(k);
+                Visit(layers[i], 0, 0, screenW, screenH, covers);
+            }
+        }
+
+        return $"{(string?)app.Attribute("name")} ({(string?)app.Attribute("bundleId")}), pantalla {screenW}x{screenH} pt, {lines.Count} elementos" +
+               (hidden > 0 ? $" (+{hidden} tapados por un popup o el teclado, omitidos)" : "") + ":\n" + string.Join('\n', lines);
 
         // (left, top, right, bottom) = zona visible heredada: la pantalla recortada por cada ancestro.
-        void Walk(XElement parent, double left, double top, double right, double bottom)
+        void Visit(XElement e, double left, double top, double right, double bottom, List<Rect> covers)
         {
-            foreach (var e in parent.Elements())
+            var r = RectOf(e);
+
+            // Regla 1: un contenedor de 0x0 oculta TODO lo que tiene dentro (ej. las capas
+            // ocultas del calendario DevExpress). Se poda el subárbol completo.
+            if (r.W <= 0 || r.H <= 0) return;
+
+            var type = Type(e);
+            if (type == "Keyboard")   // una línea en vez de ~36 teclas: Claude solo necesita saber que está abierto y dónde
             {
-                double x = Num(e, "x"), y = Num(e, "y"), w = Num(e, "width"), h = Num(e, "height");
+                lines.Add($"Keyboard (teclado abierto) @{r.X},{r.Y},{r.W},{r.H}");
+                return;
+            }
 
-                // Regla 1: un contenedor de 0x0 oculta TODO lo que tiene dentro (ej. las capas
-                // ocultas del calendario DevExpress). Se poda el subárbol completo.
-                if (w <= 0 || h <= 0) continue;
-
-                var type = ((string?)e.Attribute("type") ?? e.Name.LocalName).Replace("XCUIElementType", "");
-                var name = (string?)e.Attribute("name") ?? "";
-                var label = (string?)e.Attribute("label") ?? "";
-                var value = (string?)e.Attribute("value") ?? "";
-                if (name.StartsWith("XCUIElementType")) name = "";             // WDA pone el tipo como name si no hay uno
-
-                // Contenedores vacíos (los cientos de "Other" anidados de MAUI) no le sirven al agente.
-                var useful = name != "" || label != "" || value != "" || InteractiveTypes.Contains(type);
-
-                // Regla 2: el centro (justo donde tocaría ios_tap) debe caer en la zona visible: la pantalla
-                // recortada por TODOS sus ancestros. Así un ScrollView oculta lo que quedó bajo el encabezado,
-                // y salen las páginas vecinas de carruseles. Validado contra visible=true de WDA: 0 diferencias.
-                double cx = x + w / 2, cy = y + h / 2;
-                if (useful && cx >= left && cx <= right && cy >= top && cy <= bottom)
+            // Regla 2: el centro (justo donde tocaría ios_tap) debe caer en la zona visible: la pantalla
+            // recortada por TODOS sus ancestros. Así un ScrollView oculta lo que quedó bajo el encabezado,
+            // y salen las páginas vecinas de carruseles. Validado contra visible=true de WDA: 0 diferencias.
+            if (IsUseful(e) && r.CenterX >= left && r.CenterX <= right && r.CenterY >= top && r.CenterY <= bottom)
+            {
+                if (covers.Any(c => c.Contains(r))) hidden++;
+                else
                 {
+                    var name = Name(e);
+                    var label = (string?)e.Attribute("label") ?? "";
+                    var value = (string?)e.Attribute("value") ?? "";
                     var line = new StringBuilder(type);
                     if (label != "") line.Append($" \"{label}\"");
                     if (name != "" && name != label) line.Append($" name=\"{name}\"");
                     if (value != "" && value != label) line.Append($" value=\"{value}\"");
-                    line.Append($" @{x},{y},{w},{h}");
+                    line.Append($" @{r.X},{r.Y},{r.W},{r.H}");
 
                     // Regla 3: iOS a veces repite elementos idénticos.
                     if (seen.Add(line.ToString())) lines.Add(line.ToString());
                 }
-
-                Walk(e, Math.Max(left, x), Math.Max(top, y), Math.Min(right, x + w), Math.Min(bottom, y + h));
             }
+
+            foreach (var child in e.Elements())
+                Visit(child, Math.Max(left, r.X), Math.Max(top, r.Y), Math.Min(right, r.X + r.W), Math.Min(bottom, r.Y + r.H), covers);
         }
     }
+
+    static string Type(XElement e) => ((string?)e.Attribute("type") ?? e.Name.LocalName).Replace("XCUIElementType", "");
+
+    // WDA pone el tipo como name cuando el elemento no tiene uno.
+    static string Name(XElement e) => (string?)e.Attribute("name") is { } n && !n.StartsWith("XCUIElementType") ? n : "";
+
+    // Contenedores vacíos (los cientos de "Other" anidados de MAUI) no le sirven al agente.
+    static bool IsUseful(XElement e) =>
+        Name(e) != "" || (string?)e.Attribute("label") is { Length: > 0 } || (string?)e.Attribute("value") is { Length: > 0 }
+        || InteractiveTypes.Contains(Type(e));
+
+    static Rect RectOf(XElement e) => new(Num(e, "x"), Num(e, "y"), Num(e, "width"), Num(e, "height"));
 
     static double Num(XElement e, string attribute) =>
         double.TryParse((string?)e.Attribute(attribute), CultureInfo.InvariantCulture, out var v) ? v : 0;

@@ -2,6 +2,13 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
+// Modo de prueba sin iPhone: wda-mcp.exe --summarize pantalla.xml  ->  imprime lo que devolvería ios_ui_tree.
+if (args is ["--summarize", var xmlFile])
+{
+    Console.WriteLine(IosTools.SummarizeTree(File.ReadAllText(xmlFile)));
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 // stdout es el canal JSON-RPC: TODO log va a stderr.
