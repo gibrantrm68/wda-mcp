@@ -20,11 +20,13 @@ public static class IosTools
     {
         var status = await wda.GetAsync("/status", ct);
         var activeApp = await wda.GetAsync("/wda/activeAppInfo", ct);
+        var locked = await wda.GetAsync("/wda/locked", ct);
         var settings = await wda.SessionAsync(HttpMethod.Get, "/appium/settings", ct: ct);
 
         return new JsonObject
         {
             ["status"] = status,
+            ["locked"] = locked,   // true = pantalla bloqueada: las capturas salen negras o de la pantalla de bloqueo; usa ios_unlock
             ["activeApp"] = activeApp,
             ["session"] = new JsonObject
             {
@@ -33,6 +35,45 @@ public static class IosTools
                 ["snapshotMaxDepth"] = settings?["snapshotMaxDepth"]?.DeepClone(),
             },
         }.ToJsonString();
+    }
+
+    [McpServerTool(Name = "ios_unlock", Idempotent = true, Destructive = false)]
+    [Description("Enciende la pantalla y desbloquea el iPhone si está bloqueado (ios_status dice locked: true). " +
+                 "Si el iPhone tiene código, solo enciende la pantalla: pídele al usuario que lo desbloquee en el teléfono.")]
+    public static async Task<string> Unlock(WdaClient wda, CancellationToken ct)
+    {
+        if ((await wda.GetAsync("/wda/locked", ct))?.GetValue<bool>() == false) return "El iPhone ya estaba desbloqueado.";
+        try
+        {
+            await wda.SessionAsync(HttpMethod.Post, "/wda/unlock", new JsonObject(), ct);
+            return "Desbloqueado.";
+        }
+        catch (WdaException)   // WDA espera ~8 s a que desaparezca la pantalla de bloqueo; con código nunca pasa
+        {
+            throw new McpException("Encendí la pantalla, pero el iPhone pide código de desbloqueo y WDA no puede ingresarlo. " +
+                                   "Pídele al usuario que lo desbloquee (y, para pruebas largas, que ponga Bloqueo automático en 'Nunca').");
+        }
+    }
+
+    [McpServerTool(Name = "ios_launch_app", Idempotent = true, Destructive = false)]
+    [Description("Pone una app en primer plano por su bundleId (ej. com.Orangerie.Eventos.Mobile, com.apple.Preferences). " +
+                 "Si ya estaba abierta la trae al frente SIN reiniciarla; si no, la abre. ios_status muestra el bundleId de la app actual. " +
+                 "OJO: apps desplegadas con Hot Restart de Visual Studio (Xamarin.PreBuilt.iOS) se cierran si se abren en frío: ábrelas desde VS.")]
+    public static async Task<string> LaunchApp(WdaClient wda,
+        [Description("Bundle identifier de la app.")] string bundle_id,
+        CancellationToken ct = default)
+    {
+        // activate (no launch): launch reinicia la app aunque ya esté abierta y perdería el estado de la pantalla.
+        await wda.SessionAsync(HttpMethod.Post, "/wda/apps/activate", new JsonObject { ["bundleId"] = bundle_id }, ct);
+        // El cambio de app es animado: activeAppInfo sigue diciendo la app anterior unos instantes (visto en vivo).
+        string? active = null;
+        for (var tries = 0; tries < 15 && active != bundle_id; tries++)
+        {
+            if (tries > 0) await Task.Delay(200, ct);
+            active = (await wda.GetAsync("/wda/activeAppInfo", ct))?["bundleId"]?.ToString();
+        }
+        return active == bundle_id ? $"{bundle_id} está en primer plano."
+            : throw new McpException($"Pedí abrir {bundle_id} pero en primer plano quedó {active}. ¿Está instalada y el bundleId es correcto?");
     }
 
     [McpServerTool(Name = "ios_screenshot", ReadOnly = true)]
@@ -68,7 +109,8 @@ public static class IosTools
                  "que ios_screenshot e ios_tap. Úsala para encontrar elementos por name/label antes de tocarlos. " +
                  "Omite lo que está fuera de pantalla y lo TAPADO por popups, sheets, listas desplegables o el teclado " +
                  "(la cabecera dice cuántos se omitieron); el teclado abierto aparece como una sola línea Keyboard. " +
-                 "Si algo no cuadra con lo que esperas, confírmalo con ios_screenshot.")]
+                 "Es una foto del instante: si ves un ActivityIndicator (\"In progress\") o esperabas un cambio que aún no aparece " +
+                 "(listas de sugerencias, cargas, animaciones), vuelve a llamarla. Si algo no cuadra, confírmalo con ios_screenshot.")]
     public static async Task<string> UiTree(WdaClient wda, CancellationToken ct)
     {
         // Calcular "visible" es lo caro en WDA: en el calendario de Eventos, 31 s con él vs 0.7 s sin él.
@@ -80,7 +122,8 @@ public static class IosTools
 
     [McpServerTool(Name = "ios_tap")]
     [Description("Toca la pantalla del iPhone como un dedo. Dos formas: (x, y) en PUNTOS, tal cual salen de ios_screenshot o ios_ui_tree; " +
-                 "o name (accessibility id exacto) / label (texto visible, basta una parte): se toca el centro del primer elemento EN PANTALLA que coincida. " +
+                 "o name (accessibility id exacto) / label (texto visible: primero busca el texto exacto y, si no hay, una parte): se toca el centro " +
+                 "del primer elemento EN PANTALLA que coincida, en orden del árbol. Si el mismo texto aparece varias veces, usa coordenadas para elegir. " +
                  "TECLADO: si está abierto (ios_ui_tree muestra elementos Key), el primer toque fuera de un campo puede SOLO cerrarlo sin llegar al botón; " +
                  "ciérralo primero tocando un texto/etiqueta neutral, o verifica con ios_ui_tree que el toque tuvo efecto.")]
     public static async Task<string> Tap(WdaClient wda,
@@ -191,25 +234,34 @@ public static class IosTools
     /// (ej. el calendario trae 3 "lunes 14": el del mes visible y los de los meses vecinos, fuera de pantalla).</summary>
     static async Task<Rect> FindOnScreenAsync(WdaClient wda, string? name, string? label, CancellationToken ct)
     {
-        // Regla 4: búsqueda nativa de WDA, sin bajar el árbol completo.
-        var query = name is not null
-            ? new JsonObject { ["using"] = "accessibility id", ["value"] = name }
-            : new JsonObject { ["using"] = "predicate string", ["value"] = $"label CONTAINS '{label!.Replace("'", "\\'")}'" };
-        var found = await wda.SessionAsync(HttpMethod.Post, "/elements", query, ct) as JsonArray ?? [];
+        // Regla 4: búsqueda nativa de WDA, sin bajar el árbol completo. Para label, primero el texto EXACTO y solo
+        // si no hay en pantalla, el parcial: "BODA" no debe caer en "BODA CIVIL" si existe un "BODA" exacto.
+        var escaped = label?.Replace("'", "\\'");
+        JsonObject[] queries = name is not null
+            ? [new() { ["using"] = "accessibility id", ["value"] = name }]
+            : [new() { ["using"] = "predicate string", ["value"] = $"label == '{escaped}'" },
+               new() { ["using"] = "predicate string", ["value"] = $"label CONTAINS '{escaped}'" }];
 
         var screen = (await wda.SessionAsync(HttpMethod.Get, "/wda/screen", ct: ct))?["screenSize"]
             ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
         double sw = screen["width"]!.GetValue<double>(), sh = screen["height"]!.GetValue<double>();
 
-        foreach (var el in found)
+        var total = 0;
+        foreach (var query in queries)
         {
-            // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
-            var r = await RectAsync(wda, el?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>(), ct);
-            if (r.CenterX >= 0 && r.CenterX <= sw && r.CenterY >= 0 && r.CenterY <= sh) return r;
+            var found = await wda.SessionAsync(HttpMethod.Post, "/elements", query, ct) as JsonArray ?? [];
+            total += found.Count;
+            foreach (var el in found)
+            {
+                // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
+                var r = await RectAsync(wda, el?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>(), ct);
+                if (r.CenterX >= 0 && r.CenterX <= sw && r.CenterY >= 0 && r.CenterY <= sh) return r;
+            }
         }
-        throw new McpException(found.Count == 0
-            ? $"Ningún elemento coincide con {query["using"]} = {query["value"]}."
-            : $"{found.Count} elemento(s) coinciden con {query["value"]}, pero ninguno está en pantalla; usa ios_swipe para llegar a él.");
+        var what = name is not null ? $"name = {name}" : $"label ~ {label}";
+        throw new McpException(total == 0
+            ? $"Ningún elemento coincide con {what}."
+            : $"Hay elementos que coinciden con {what}, pero ninguno está en pantalla; usa ios_swipe para llegar a él.");
     }
 
     // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
@@ -245,7 +297,8 @@ public static class IosTools
         var hidden = 0;
 
         // Regla 4: el teclado vive en su propia Window y tapa desde su borde superior hasta el fondo de la pantalla.
-        var keyboard = app.Descendants().FirstOrDefault(e => Type(e) == "Keyboard");
+        // A media animación el teclado existe pero está fuera de pantalla (visto: y=896): ese no cuenta.
+        var keyboard = app.Descendants().FirstOrDefault(e => Type(e) == "Keyboard" && Num(e, "y") < screenH);
         Rect? keyboardCover = keyboard is null ? null : new(0, Num(keyboard, "y"), screenW, screenH - Num(keyboard, "y"));
 
         // Regla 5: los hijos de cada Window son CAPAS en orden de dibujo (la última queda encima). Una capa posterior
@@ -281,7 +334,7 @@ public static class IosTools
             var type = Type(e);
             if (type == "Keyboard")   // una línea en vez de ~36 teclas: Claude solo necesita saber que está abierto y dónde
             {
-                lines.Add($"Keyboard (teclado abierto) @{r.X},{r.Y},{r.W},{r.H}");
+                if (e == keyboard) lines.Add($"Keyboard (teclado abierto) @{r.X},{r.Y},{r.W},{r.H}");
                 return;
             }
 
