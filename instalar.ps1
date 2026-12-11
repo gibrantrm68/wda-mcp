@@ -46,6 +46,7 @@ if (-not $ipa) {
     Write-Host '   No encontre WDA-reyma.ipa en Descargas: eligelo en la ventana que se abrio (Cancelar = saltar este paso).'
     # El dialogo necesita STA y PowerShell 7 puede no serlo: corre en un powershell aparte. -EncodedCommand evita lios de comillas.
     $pick = @'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
 $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
 $d = New-Object System.Windows.Forms.OpenFileDialog -Property @{ Title = 'Elige WDA-reyma.ipa'; Filter = 'App de iOS (*.ipa)|*.ipa' }
