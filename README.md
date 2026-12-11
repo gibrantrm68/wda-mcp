@@ -10,6 +10,24 @@ Claude Code ──stdio (JSON-RPC)──> wda-mcp.exe ──HTTP (W3C WebDriver)
 - Gestiona sola la **sesión WDA**: la crea al primer uso y la recrea si WDA la invalida.
 - Se adjunta a la app que esté en primer plano (no pide `bundleId`), así que funciona con apps desplegadas con Hot Restart sin cerrarlas.
 
+## Instalar (compañeros del equipo)
+
+En PowerShell, sin Admin:
+
+```powershell
+irm https://raw.githubusercontent.com/gibrantrm68/wda-mcp/main/instalar.ps1 | iex
+```
+
+Descarga el último release (`wda-mcp.exe` autocontenido + `ios.exe` de go-ios) en `%LOCALAPPDATA%\wda-mcp\app`, instala uv si falta, registra el MCP en Claude Code y termina con `--doctor`. Para actualizar, se corre lo mismo.
+
+Antes, una sola vez:
+
+1. Driver USB de Apple: la app **Dispositivos Apple** (Microsoft Store) o iTunes.
+2. iPhone conectado por cable, con **Confiar** aceptado y **Modo Desarrollador** activado (Ajustes > Privacidad y seguridad).
+3. El iPhone debe estar en el profile "WDA - Development". Pide `WDA-reyma.ipa` por el canal interno y déjalo en **Descargas**: el instalador lo instala. No se publica aquí porque lleva los UDIDs del equipo.
+
+**Publicar una versión:** `git tag v0.1.0 && git push origin v0.1.0`. El workflow `release.yml` arma el zip y crea el release.
+
 ## Requisitos
 
 - Windows (las capturas se redimensionan con `System.Drawing`).

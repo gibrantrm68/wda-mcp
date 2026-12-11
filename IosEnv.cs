@@ -11,6 +11,10 @@ static class IosEnv
     static readonly string Ios = File.Exists(Path.Combine(AppContext.BaseDirectory, "ios.exe"))
         ? Path.Combine(AppContext.BaseDirectory, "ios.exe") : "ios";
 
+    // El instalador de uv lo deja en ~\.local\bin; buscarlo ahí cubre un Claude abierto antes de que se actualizara el PATH.
+    static readonly string Uvx = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "uvx.exe"))
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "uvx.exe") : "uvx";
+
     public static readonly Uri WdaUrl = new(Environment.GetEnvironmentVariable("WDA_URL") ?? "http://127.0.0.1:8100");
 
     // Bundle ID del WDA firmado del equipo (profile "WDA - Development").
@@ -43,7 +47,7 @@ static class IosEnv
         string? device = null;
 
         var ok = await Check("go-ios", async () => Unless((await RunAsync(Ios, "version", ct)).Contains("version"), "ios.exe no respondió."))
-              && await Check("uv (para montar el DDI)", async () => Unless((await RunAsync("uvx", "--version", ct)).Contains("uvx"), "uvx no respondió."))
+              && await Check("uv (para montar el DDI)", async () => Unless((await RunAsync(Uvx, "--version", ct)).Contains("uvx"), "uvx no respondió."))
               && await Check("iPhone conectado", async () => Unless(!(await RunAsync(Ios, "list", ct)).Contains("\"deviceList\":[]"),
                      "no veo ningún iPhone. Conéctalo por cable y desbloquéalo; si nunca aparece, instala 'Dispositivos Apple' (Microsoft Store) o iTunes."))
               && await Check("iPhone confía en esta PC", async () =>
@@ -55,7 +59,7 @@ static class IosEnv
               && await Check("Modo Desarrollador", async () => Unless((await RunAsync(Ios, "devmode get", ct)).Contains("\"DeveloperModeEnabled\":true"),
                      "actívalo en Ajustes > Privacidad y seguridad > Modo de desarrollador (el iPhone se reinicia)."))
               && await Check($"WDA instalado ({WdaBundleId})", async () => Unless((await RunAsync(Ios, "apps --all", ct)).Contains(WdaBundleId),
-                     "instálalo con: ios install --path=WDA-reyma-firmado.app"));
+                     "instálalo con: ios install --path=WDA-reyma.ipa (el .ipa se comparte por el canal interno del equipo)"));
         if (ok)
         {
             const string hint = "se levanta solo al usar cualquier tool (o con wda-mcp.exe --up).";
@@ -71,7 +75,7 @@ static class IosEnv
         if (await WdaReadyAsync(ct)) { log("WDA: ya respondía."); return; }
 
         if (!(await RunAsync(Ios, "apps --all", ct)).Contains(WdaBundleId))
-            throw new McpException($"WDA ({WdaBundleId}) no está instalado en el iPhone. Instálalo con: ios install --path=WDA-reyma-firmado.app");
+            throw new McpException($"WDA ({WdaBundleId}) no está instalado en el iPhone. Instálalo con: ios install --path=WDA-reyma.ipa");
 
         log("WDA: arrancando en el iPhone y reenviando el puerto...");
         StartBackground("forward", $"forward {WdaUrl.Port} 8100"); // si ya había uno, este no puede usar el puerto y se cierra solo
@@ -98,7 +102,7 @@ static class IosEnv
         if ((await RunAsync(Ios, "image list", ct)).Contains("\"signature\"")) { log("DDI: ya estaba montado."); return; }
 
         log("DDI: montando con pymobiledevice3 (la primera vez descarga ~25 MB)...");
-        var output = await RunAsync("uvx", "--managed-python pymobiledevice3 mounter auto-mount", ct, timeoutSeconds: 300);
+        var output = await RunAsync(Uvx, "--managed-python pymobiledevice3 mounter auto-mount", ct, timeoutSeconds: 300);
         if (output.Contains("DeviceLocked"))
             throw new McpException("El iPhone está bloqueado y así no deja montar el DDI. Pide a la persona que lo desbloquee y vuelve a intentar.");
         if (!(await RunAsync(Ios, "image list", ct)).Contains("\"signature\""))
@@ -160,6 +164,6 @@ static class IosEnv
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
             })!;
         }
-        catch (Win32Exception) { throw new McpException(exe == "uvx" ? "No encontré uvx: instala uv (winget install astral-sh.uv) y abre una terminal nueva." : $"No encontré {exe}. Instala go-ios o pon ios.exe junto a wda-mcp.exe."); }
+        catch (Win32Exception) { throw new McpException(exe == Uvx ? "No encontré uvx: instala uv (winget install astral-sh.uv) y abre una terminal nueva." : $"No encontré {exe}. Instala go-ios o pon ios.exe junto a wda-mcp.exe."); }
     }
 }
