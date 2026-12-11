@@ -42,8 +42,20 @@ if (Get-Command claude -ErrorAction SilentlyContinue) {
 Write-Host '4/5 WDA en el iPhone...'
 $ipa = Get-ChildItem (Join-Path $env:USERPROFILE 'Downloads') -Filter 'WDA-reyma*.ipa' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime | Select-Object -Last 1
+if (-not $ipa) {
+    Write-Host '   No encontre WDA-reyma.ipa en Descargas: eligelo en la ventana que se abrio (Cancelar = saltar este paso).'
+    # El dialogo necesita STA y PowerShell 7 puede no serlo: corre en un powershell aparte. -EncodedCommand evita lios de comillas.
+    $pick = @'
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+$d = New-Object System.Windows.Forms.OpenFileDialog -Property @{ Title = 'Elige WDA-reyma.ipa'; Filter = 'App de iOS (*.ipa)|*.ipa' }
+if ($d.ShowDialog($owner) -eq 'OK') { $d.FileName }
+'@
+    $picked = powershell -NoProfile -STA -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pick)))
+    if ($picked) { $ipa = Get-Item $picked }
+}
 if ($ipa) { & $ios install "--path=$($ipa.FullName)" }
-else { Write-Host '   No encontre WDA-reyma.ipa en Descargas. Pidelo al equipo, dejalo ahi y vuelve a correr el instalador.' -ForegroundColor Yellow }
+else { Write-Host '   Sin WDA: pide WDA-reyma.ipa al equipo y vuelve a correr el instalador.' -ForegroundColor Yellow }
 
 Write-Host '5/5 Diagnostico (lo marcado APAGADO se levanta solo al usar Claude):'
 & $exe --doctor
