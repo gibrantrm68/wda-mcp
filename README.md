@@ -14,7 +14,12 @@ Claude Code ──stdio (JSON-RPC)──> wda-mcp.exe ──HTTP (W3C WebDriver)
 
 - Windows (las capturas se redimensionan con `System.Drawing`).
 - .NET SDK 10.
-- iPhone con WDA corriendo (probado con WDA 13.1.3, iOS 26) y el puerto reenviado a la PC, por ejemplo con [go-ios](https://github.com/danielpaulus/go-ios): `ios forward 8100 8100`.
+- iPhone con WDA corriendo (probado con WDA 13.1.3, iOS 26) y el puerto reenviado a la PC, por ejemplo con [go-ios](https://github.com/danielpaulus/go-ios):
+  ```powershell
+  ios runwda --bundleid=com.reyma.qa.wda.xctrunner --testrunnerbundleid=com.reyma.qa.wda.xctrunner --xctestconfig=WebDriverAgentRunner.xctest
+  ios forward 8100 8100
+  ```
+  El WDA del equipo está firmado con el bundle ID `com.reyma.qa.wda.xctrunner` y el profile "WDA - Development".
 
 ## Compilar y registrar
 
@@ -25,7 +30,7 @@ dotnet publish -c Release -o publish
 claude mcp add wda-mcp --scope user -e WDA_URL=http://127.0.0.1:8100 -- "<ruta>\publish\wda-mcp.exe"
 ```
 
-Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conectado con 6 tools.
+Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conectado con 9 tools.
 
 ¿Por qué dos copias? Mientras una sesión de Claude Code tenga el servidor abierto, Windows bloquea su `.exe`. Con la copia en `publish\`, `dotnet build` (que escribe en `bin\`) nunca choca con Claude Code:
 
@@ -43,19 +48,22 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 
 | Tool | Qué hace |
 |---|---|
-| `ios_status` | Estado de WDA, app en primer plano y settings de la sesión. Úsala primero. |
-| `ios_screenshot` | Captura PNG escalada a **puntos** de iOS: un píxel = un punto, así que sus coordenadas sirven tal cual para tocar. |
-| `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`. |
-| `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible, búsqueda parcial). Solo toca elementos que estén en pantalla. |
+| `ios_status` | Estado de WDA, app en primer plano, si el iPhone está bloqueado (`locked`) y settings de la sesión. Úsala primero. |
+| `ios_screenshot` | Captura PNG escalada a **puntos** de iOS: un píxel = un punto, así que sus coordenadas sirven tal cual para tocar. Si sale toda negra (pantalla apagada o bloqueada), lo avisa. |
+| `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`, con marcas `(foco)`, `(deshabilitado)` y `placeholder="..."`. Si hay una alerta de iOS abierta, la muestra arriba con sus botones. |
+| `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible: primero exacto, luego parcial). Solo toca elementos que estén en pantalla. |
 | `ios_swipe` | Desliza de (x1,y1) a (x2,y2). ~300 ms = scroll con inercia; 800–1500 ms = arrastre preciso. |
 | `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. |
+| `ios_alert` | Responde una alerta (de iOS, como los permisos, o de la app) tocando el botón con ese texto. |
+| `ios_unlock` | Enciende y desbloquea; si hay código de bloqueo, avisa que lo haga una persona. |
+| `ios_launch_app` | Trae una app al frente por `bundle_id` sin reiniciarla (conserva el estado de apps de Hot Restart). |
 
 Las tres primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el teléfono no, así que Claude Code pide permiso antes de usarlas.
 
 ## Decisiones de diseño
 
 - **Gestos con W3C Actions** (`POST /session/{id}/actions`, `origin: viewport`). Nunca `/wda/tap`, que ya no existe en WDA 13.
-- **Búsqueda con `accessibility id` y `predicate string`** (`label CONTAINS '...'`). De todas las coincidencias se usa la primera cuyo centro esté en pantalla (por ejemplo, un calendario trae también los días de los meses vecinos, fuera de pantalla).
+- **Búsqueda con `accessibility id` y `predicate string`** (`label == '...'` y, si no hay, `label CONTAINS '...'`). De todas las coincidencias se usa la primera cuyo centro esté en pantalla (por ejemplo, un calendario trae también los días de los meses vecinos, fuera de pantalla).
 - **Settings de sesión:** `waitForIdleTimeout = 0`, porque una app con animaciones nunca se queda "quieta", y `snapshotMaxDepth = 50`, porque MAUI anida unos 29 niveles y con 15 se perdía todo el contenido.
 - **`ios_ui_tree` no pide el atributo `visible`:** calcularlo es lo caro en WDA (31 s contra 0.7 s en una pantalla de calendario). La visibilidad se deduce de las posiciones:
   1. Un contenedor de 0×0 oculta todo su contenido.
@@ -64,6 +72,7 @@ Las tres primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el
 
   Coincidió con el `visible` de WDA en las pantallas probadas.
 - **Overlays:** los hijos de cada `Window` son capas en orden de dibujo; una capa posterior con contenido tapa lo que cae en su recuadro (popups, sheets, listas de autocompletado). El teclado vive en otra `Window` y tapa desde su borde hasta el fondo; se resume en una sola línea `Keyboard`. La cabecera indica cuántos elementos se omitieron por estar tapados.
+- **Alertas de iOS:** los permisos ("¿Permitir notificaciones?") son de SpringBoard, no de la app, así que no salen en `/source`. `ios_ui_tree` los consulta aparte con `/alert/text` y `/wda/alert/buttons`. Idea tomada de DeviceKit, igual que las marcas `(foco)`/`(deshabilitado)` y la detección de captura negra.
 - **Modo de prueba sin iPhone:** `wda-mcp.exe --summarize pantalla.xml` imprime lo que devolvería `ios_ui_tree` para un XML de `/source` guardado.
 - **Texto:** en MAUI el AutomationId lo lleva un contenedor que envuelve al campo real, y `/clear` sobre ese contenedor responde OK sin borrar nada. Por eso `ios_input_text` trabaja sobre el elemento enfocado (`/element/active`) y, después de tocar, espera a que el foco llegue al campo, porque iOS lo mueve con retraso.
 

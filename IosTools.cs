@@ -79,7 +79,7 @@ public static class IosTools
     [McpServerTool(Name = "ios_screenshot", ReadOnly = true)]
     [Description("Captura de pantalla actual del iPhone (PNG). La imagen viene escalada a PUNTOS de iOS: " +
                  "un píxel de la imagen = un punto, así que sus coordenadas (x, y) sirven tal cual para ios_tap e ios_swipe.")]
-    public static async Task<ImageContentBlock> Screenshot(WdaClient wda, CancellationToken ct)
+    public static async Task<IEnumerable<ContentBlock>> Screenshot(WdaClient wda, CancellationToken ct)
     {
         // WDA devuelve el PNG en píxeles reales y en base64: {"value": "iVBORw0KGgo..."}
         var base64 = (await wda.GetAsync("/screenshot", ct))?.GetValue<string>()
@@ -100,7 +100,24 @@ public static class IosTools
             throw new McpException($"La captura ({source.Width}x{source.Height} px) y la pantalla ({width}x{height} pt) " +
                                    "no tienen la misma orientación; no se puede escalar a puntos.");
 
-        return ImageContentBlock.FromBytes(Resize(source, width, height), "image/png"); // el SDK lo codifica en base64
+        var image = ImageContentBlock.FromBytes(Resize(source, width, height), "image/png"); // el SDK lo codifica en base64
+
+        // Idea de DeviceKit: con la pantalla apagada WDA devuelve una imagen negra sin error, y el agente
+        // se pone a "analizar" un rectángulo negro. Revisamos una rejilla de 16x16 puntos.
+        return IsBlack(source)
+            ? [new TextContentBlock { Text = "La captura salió completamente negra: la pantalla está apagada o bloqueada. Revisa ios_status (locked) y usa ios_unlock." }, image]
+            : [image];
+    }
+
+    static bool IsBlack(Bitmap bmp)
+    {
+        for (var i = 0; i < 16; i++)
+            for (var j = 0; j < 16; j++)
+            {
+                var c = bmp.GetPixel(bmp.Width * i / 16 + bmp.Width / 32, bmp.Height * j / 16 + bmp.Height / 32);
+                if (c.R + c.G + c.B > 30) return false;
+            }
+        return true;
     }
 
     [McpServerTool(Name = "ios_ui_tree", ReadOnly = true)]
@@ -117,7 +134,13 @@ public static class IosTools
         // Lo excluimos y deducimos la visibilidad por bounds en SummarizeTree.
         var xml = (await wda.SessionAsync(HttpMethod.Get, "/source?excluded_attributes=visible,accessible", ct: ct))?.GetValue<string>()
             ?? throw new McpException("WDA no devolvió el árbol de la pantalla.");
-        return SummarizeTree(xml);
+
+        // Campo con el foco (donde caería lo que se escriba). Sin foco WDA responde error: es normal.
+        Rect? focused = null;
+        try { if (await ActiveIdAsync(wda, ct) is { } id) focused = await RectAsync(wda, id, ct); }
+        catch (WdaException) { }
+
+        return await SystemAlertAsync(wda, ct) + SummarizeTree(xml, focused);
     }
 
     [McpServerTool(Name = "ios_tap")]
@@ -275,11 +298,36 @@ public static class IosTools
         return new(r["x"]!.GetValue<double>(), r["y"]!.GetValue<double>(), r["width"]!.GetValue<double>(), r["height"]!.GetValue<double>());
     }
 
-    readonly record struct Rect(double X, double Y, double W, double H)
+    internal readonly record struct Rect(double X, double Y, double W, double H)
     {
         public double CenterX => X + W / 2;
         public double CenterY => Y + H / 2;
         public bool Contains(Rect o) => o.CenterX >= X && o.CenterX <= X + W && o.CenterY >= Y && o.CenterY <= Y + H;
+    }
+
+    [McpServerTool(Name = "ios_alert")]
+    [Description("Responde una alerta (de iOS, ej. '¿Permitir notificaciones?', o de la app) tocando el botón con ese texto. " +
+                 "ios_ui_tree muestra arriba 'ALERTA' con su texto y botones cuando hay una.")]
+    public static async Task<string> Alert(WdaClient wda,
+        [Description("Texto exacto del botón, tal como lo lista ios_ui_tree (ej. \"Permitir\", \"No permitir\", \"OK\").")] string button,
+        CancellationToken ct = default)
+    {
+        await wda.SessionAsync(HttpMethod.Post, "/alert/accept", new JsonObject { ["name"] = button }, ct);
+        return $"Toqué \"{button}\" en la alerta.";
+    }
+
+    /// <summary>Línea de cabecera si hay una alerta abierta. Las alertas de iOS (permisos) son de SpringBoard, no de la app,
+    /// así que NO salen en /source de la app: sin esto el agente no las ve (idea de DeviceKit, que las agrega al árbol).</summary>
+    static async Task<string> SystemAlertAsync(WdaClient wda, CancellationToken ct)
+    {
+        try
+        {
+            var text = (await wda.SessionAsync(HttpMethod.Get, "/alert/text", ct: ct))?.ToString();
+            var buttons = await wda.SessionAsync(HttpMethod.Get, "/wda/alert/buttons", ct: ct) as JsonArray ?? [];
+            return $"ALERTA abierta: \"{text?.Replace('\n', ' ')}\" botones: {string.Join(", ", buttons.Select(b => $"\"{b}\""))} " +
+                   "-> respóndela con ios_alert antes de seguir; tapa la pantalla.\n";
+        }
+        catch (WdaException) { return ""; }   // "no such alert": lo normal
     }
 
     // Tipos que se pueden tocar o editar aunque no tengan texto (ej. un botón solo con icono).
@@ -288,7 +336,7 @@ public static class IosTools
          "Cell", "Link", "SegmentedControl", "Stepper", "Picker", "PickerWheel", "Toggle"];
 
     /// <summary>XML de /source (decenas de KB) -> una línea por elemento útil (pocos KB).</summary>
-    internal static string SummarizeTree(string xml)
+    internal static string SummarizeTree(string xml, Rect? focused = null)
     {
         var app = XElement.Parse(xml);
         double screenW = Num(app, "width"), screenH = Num(app, "height");
@@ -353,7 +401,13 @@ public static class IosTools
                     if (label != "") line.Append($" \"{label}\"");
                     if (name != "" && name != label) line.Append($" name=\"{name}\"");
                     if (value != "" && value != label) line.Append($" value=\"{value}\"");
+                    // Texto de ayuda de un campo vacío ("Buscar..."): identifica campos sin label.
+                    if (label == "" && value == "" && (string?)e.Attribute("placeholderValue") is { Length: > 0 } hint) line.Append($" placeholder=\"{hint}\"");
                     line.Append($" @{r.X},{r.Y},{r.W},{r.H}");
+                    // Idea de DeviceKit: marcar solo lo que se sale de lo normal. Un campo deshabilitado no recibe el foco
+                    // (así se nos escondió que Cliente esperaba a que Tipo de Evento se eligiera de la lista).
+                    if ((string?)e.Attribute("enabled") == "false") line.Append(" (deshabilitado)");
+                    if (focused is { } f && r == f) line.Append(" (foco)");
 
                     // Regla 3: iOS a veces repite elementos idénticos.
                     if (seen.Add(line.ToString())) lines.Add(line.ToString());
