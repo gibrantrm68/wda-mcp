@@ -312,7 +312,11 @@ public static class IosTools
     {
         if (await KeyboardTopAsync(wda, ct) is null) return "No había teclado abierto.";
         // El genérico (sin keyNames) falla con teclados en español: la tecla intro se llama "aceptar" (visto en vivo).
-        try
+        // En un campo de varias líneas (TextView) esa tecla agrega un salto de línea en vez de cerrar: ahí, solo la barra.
+        var focused = await ActiveIdAsync(wda, ct);
+        var multiline = focused is not null &&
+            (await wda.SessionAsync(HttpMethod.Get, $"/element/{focused}/name", ct: ct))?.ToString() == "XCUIElementTypeTextView";
+        if (!multiline) try
         {
             await wda.SessionAsync(HttpMethod.Post, "/wda/keyboard/dismiss", new JsonObject
             {
