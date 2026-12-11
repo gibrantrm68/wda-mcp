@@ -164,7 +164,7 @@ public static class IosTools
         var target = "coordenadas";
         if (name is not null || label is not null)
         {
-            var r = await FindOnScreenAsync(wda, name, label, ct);
+            var (_, r) = await FindOnScreenAsync(wda, name, label, ct);
             (x, y) = (r.CenterX, r.CenterY);
             target = name is not null ? $"name=\"{name}\"" : $"label~\"{label}\"";
         }
@@ -203,7 +203,7 @@ public static class IosTools
                  "AUTOCOMPLETES: escribir solo filtra; luego lee ios_ui_tree y toca la sugerencia con ios_tap (hasta entonces el valor no cuenta como elegido " +
                  "y otros campos pueden seguir deshabilitados). " +
                  "OJO: el teclado queda abierto y TAPA la mitad inferior de la pantalla (ios_ui_tree sigue listando lo de debajo); " +
-                 "para cerrarlo toca un texto/etiqueta fuera de los campos antes de tocar botones de abajo.")]
+                 "ciérralo con ios_hide_keyboard antes de tocar algo de abajo.")]
     public static async Task<string> InputText(WdaClient wda,
         [Description("Texto a escribir (puede ser vacío con clear=true para solo borrar).")] string text,
         [Description("Accessibility id del campo (AutomationId en MAUI, ej. campo_cliente).")] string? name = null,
@@ -216,15 +216,16 @@ public static class IosTools
         string? id;
         if (name is not null || label is not null)
         {
-            var field = await FindOnScreenAsync(wda, name, label, ct);
+            var (fieldId, field) = await FindOnScreenAsync(wda, name, label, ct);
             await FingerAsync(wda, ct, Move((int)Math.Round(field.CenterX), (int)Math.Round(field.CenterY), 0), Down, Pause(50), Up);
 
             // iOS mueve el foco unos instantes DESPUÉS del toque; si escribimos ya, va al campo anterior (visto en vivo).
-            // Esperamos a que el campo enfocado esté dentro del recuadro del que tocamos.
+            // Esperamos a que el campo enfocado esté dentro del recuadro del que tocamos, releyendo dónde está AHORA:
+            // al abrirse el teclado iOS desplaza la página para dejar el campo visible (flujo 09: Nombre del Evento).
             for (var tries = 0; ; tries++)
             {
                 id = await ActiveIdAsync(wda, ct);
-                if (id is not null && field.Contains(await RectAsync(wda, id, ct))) break;
+                if (id is not null && (await RectAsync(wda, fieldId, ct)).Contains(await RectAsync(wda, id, ct))) break;
                 if (tries == 10) throw new McpException("Toqué el campo pero no recibió el foco en 2 s (¿no es editable, o lo tapa el teclado/un popup?).");
                 await Task.Delay(200, ct);
             }
@@ -260,7 +261,7 @@ public static class IosTools
 
     /// <summary>Recuadro del primer elemento que coincide Y cuyo centro está en pantalla
     /// (ej. el calendario trae 3 "lunes 14": el del mes visible y los de los meses vecinos, fuera de pantalla).</summary>
-    static async Task<Rect> FindOnScreenAsync(WdaClient wda, string? name, string? label, CancellationToken ct)
+    static async Task<(string Id, Rect Rect)> FindOnScreenAsync(WdaClient wda, string? name, string? label, CancellationToken ct)
     {
         // Regla 4: búsqueda nativa de WDA, sin bajar el árbol completo. Para label, primero el texto EXACTO y solo
         // si no hay en pantalla, el parcial: "BODA" no debe caer en "BODA CIVIL" si existe un "BODA" exacto.
@@ -274,27 +275,74 @@ public static class IosTools
             ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
         double sw = screen["width"]!.GetValue<double>(), sh = screen["height"]!.GetValue<double>();
 
-        var total = 0;
+        // Con el teclado abierto, lo que queda debajo de su borde no se puede tocar: el toque cae en una tecla
+        // (flujo 09: "Cantidad de personas" quedó bajo el teclado y el toque escribió una "V").
+        var visibleBottom = await KeyboardTopAsync(wda, ct) ?? sh;
+
+        int total = 0, underKeyboard = 0;
         foreach (var query in queries)
         {
             var found = await wda.SessionAsync(HttpMethod.Post, "/elements", query, ct) as JsonArray ?? [];
             total += found.Count;
             foreach (var el in found)
             {
-                // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
-                var r = await RectAsync(wda, el?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>(), ct);
-                if (r.CenterX >= 0 && r.CenterX <= sw && r.CenterY >= 0 && r.CenterY <= sh) return r;
+                var id = ElementId(el);
+                var r = await RectAsync(wda, id, ct);
+                if (r.CenterX < 0 || r.CenterX > sw || r.CenterY < 0 || r.CenterY > sh) continue;
+                if (r.CenterY >= visibleBottom) { underKeyboard++; continue; }
+                return (id!, r);
             }
         }
         var what = name is not null ? $"name = {name}" : $"label ~ {label}";
-        throw new McpException(total == 0
-            ? $"Ningún elemento coincide con {what}."
+        throw new McpException(total == 0 ? $"Ningún elemento coincide con {what}."
+            : underKeyboard > 0 ? $"{what} está tapado por el teclado: ciérralo con ios_hide_keyboard y vuelve a intentar."
             : $"Hay elementos que coinciden con {what}, pero ninguno está en pantalla; usa ios_swipe para llegar a él.");
     }
 
+    /// <summary>Borde superior del teclado, o null si no hay teclado abierto.</summary>
+    static async Task<double?> KeyboardTopAsync(WdaClient wda, CancellationToken ct) =>
+        await wda.SessionAsync(HttpMethod.Post, "/elements",
+            new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeKeyboard" }, ct) is JsonArray { Count: > 0 } k
+            ? (await RectAsync(wda, ElementId(k[0]), ct)).Y : null;
+
+    [McpServerTool(Name = "ios_hide_keyboard", Idempotent = true, Destructive = false)]
+    [Description("Cierra el teclado tocando su tecla de confirmar (aceptar/Done/Listo/Return). Úsala cuando el teclado tape lo que " +
+                 "necesitas tocar o leer; en campos numéricos también confirma el valor. Tocar etiquetas NO siempre lo cierra.")]
+    public static async Task<string> HideKeyboard(WdaClient wda, CancellationToken ct = default)
+    {
+        if (await KeyboardTopAsync(wda, ct) is null) return "No había teclado abierto.";
+        // El genérico (sin keyNames) falla con teclados en español: la tecla intro se llama "aceptar" (visto en vivo).
+        try
+        {
+            await wda.SessionAsync(HttpMethod.Post, "/wda/keyboard/dismiss", new JsonObject
+            {
+                ["keyNames"] = new JsonArray("aceptar", "Aceptar", "Done", "Listo", "Return", "Intro", "OK"),
+            }, ct);
+            return "Cerré el teclado.";
+        }
+        catch (WdaException) { }
+
+        // El teclado numérico no tiene tecla intro: la app pone encima una barra con un botón ✓. Se toca el de más a la
+        // derecha aunque diga deshabilitado (en Orangerie WDA lo reporta así y sí funciona).
+        var buttons = new List<Rect>();
+        foreach (var bar in await wda.SessionAsync(HttpMethod.Post, "/elements",
+                     new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeToolbar" }, ct) as JsonArray ?? [])
+            foreach (var b in await wda.SessionAsync(HttpMethod.Post, $"/element/{ElementId(bar)}/elements",
+                         new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeButton" }, ct) as JsonArray ?? [])
+                buttons.Add(await RectAsync(wda, ElementId(b), ct));
+        if (buttons.Count == 0)
+            throw new McpException("El teclado no tiene tecla de confirmar ni barra con botón ✓. Mira ios_screenshot y toca lo que la app use para cerrarlo.");
+
+        var ok = buttons.MaxBy(r => r.X);
+        await FingerAsync(wda, ct, Move((int)Math.Round(ok.CenterX), (int)Math.Round(ok.CenterY), 0), Down, Pause(50), Up);
+        return $"Cerré el teclado con el botón de su barra en ({ok.CenterX:0},{ok.CenterY:0}).";
+    }
+
     // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
+    static string? ElementId(JsonNode? el) => el?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>();
+
     static async Task<string?> ActiveIdAsync(WdaClient wda, CancellationToken ct) =>
-        (await wda.SessionAsync(HttpMethod.Get, "/element/active", ct: ct))?["element-6066-11e4-a52e-4f735466cecf"]?.GetValue<string>();
+        ElementId(await wda.SessionAsync(HttpMethod.Get, "/element/active", ct: ct));
 
     static async Task<Rect> RectAsync(WdaClient wda, string? id, CancellationToken ct)
     {
