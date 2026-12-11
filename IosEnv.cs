@@ -20,8 +20,8 @@ static class IosEnv
     // Bundle ID del WDA firmado del equipo (profile "WDA - Development").
     const string WdaBundleId = "com.reyma.qa.wda.xctrunner";
 
-    public static readonly string LogDir = Directory.CreateDirectory(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "wda-mcp", "logs")).FullName;
+    static readonly string HomeDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "wda-mcp");
+    public static readonly string LogDir = Directory.CreateDirectory(Path.Combine(HomeDir, "logs")).FullName;
 
     /// <summary>Revisa cada pieza en orden y arranca la que falte.</summary>
     public static async Task EnsureAsync(Action<string> log, CancellationToken ct)
@@ -152,7 +152,7 @@ static class IosEnv
     static void StartBackground(string name, string args) =>
         Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{Ios}\" {args} < nul > \"{Path.Combine(LogDir, name + ".log")}\" 2>&1\"")
         {
-            UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
+            UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = HomeDir,
         })?.Dispose();
 
     static Process Start(string exe, string args)
@@ -162,6 +162,7 @@ static class IosEnv
             return Process.Start(new ProcessStartInfo(exe, args)
             {
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+                WorkingDirectory = HomeDir, // go-ios deja archivos en la carpeta actual (selfIdentity.plist del túnel)
             })!;
         }
         catch (Win32Exception) { throw new McpException(exe == Uvx ? "No encontré uvx: instala uv (winget install astral-sh.uv) y abre una terminal nueva." : $"No encontré {exe}. Instala go-ios o pon ios.exe junto a wda-mcp.exe."); }
