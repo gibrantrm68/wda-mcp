@@ -78,7 +78,7 @@ static class IosEnv
             throw new McpException($"WDA ({WdaBundleId}) no está instalado en el iPhone. Instálalo con: ios install --path=WDA-reyma.ipa");
 
         log("WDA: arrancando en el iPhone y reenviando el puerto...");
-        StartBackground("forward", $"forward {WdaUrl.Port} 8100"); // si ya había uno, este no puede usar el puerto y se cierra solo
+        StartBackground("forward", $"forward {WdaUrl.Port} 8100");
         StartBackground("wda", $"runwda --bundleid={WdaBundleId} --testrunnerbundleid={WdaBundleId} --xctestconfig=WebDriverAgentRunner.xctest");
         for (var i = 0; i < 30; i++)
         {
@@ -149,11 +149,22 @@ static class IosEnv
     /// nuestro stdin/stdout, que son el canal JSON-RPC. Sobrevive a wda-mcp: la siguiente sesión lo encuentra arriba.
     /// UseShellExecute = no hereda NINGÚN handle: con herencia mantenía abierto nuestro stdout y el cliente MCP
     /// nunca veía que wda-mcp había terminado.</summary>
-    static void StartBackground(string name, string args) =>
-        Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{Ios}\" {args} < nul > \"{Path.Combine(LogDir, name + ".log")}\" 2>&1\"")
+    /// Antes cierra el que arrancamos la vez anterior (PID en {name}.pid): tras desconectar el iPhone, un forward viejo
+    /// seguía ocupando el puerto sin llegar al teléfono, y el nuevo no podía abrirlo.
+    static void StartBackground(string name, string args)
+    {
+        var pidFile = Path.Combine(HomeDir, name + ".pid");
+        // ponytail: el nombre "cmd" evita matar otro programa si Windows reusó el PID; no distingue otro cmd con el mismo PID.
+        if (File.Exists(pidFile) && int.TryParse(File.ReadAllText(pidFile), out var old))
+            try { using var p = Process.GetProcessById(old); if (p.ProcessName == "cmd") p.Kill(entireProcessTree: true); }
+            catch (ArgumentException) { } // ya no existe
+
+        using var started = Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{Ios}\" {args} < nul > \"{Path.Combine(LogDir, name + ".log")}\" 2>&1\"")
         {
             UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = HomeDir,
-        })?.Dispose();
+        });
+        File.WriteAllText(pidFile, started?.Id.ToString() ?? "");
+    }
 
     static Process Start(string exe, string args)
     {
