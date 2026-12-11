@@ -18,7 +18,9 @@ En PowerShell, sin Admin:
 irm https://raw.githubusercontent.com/gibrantrm68/wda-mcp/main/instalar.ps1 | iex
 ```
 
-Descarga el último release (`wda-mcp.exe` autocontenido + `ios.exe` de go-ios) en `%LOCALAPPDATA%\wda-mcp\app`, instala uv si falta, registra el MCP en Claude Code y termina con `--doctor`. Para actualizar, se corre lo mismo.
+Descarga el último release (`wda-mcp.exe` autocontenido + `ios.exe` de go-ios) en `%LOCALAPPDATA%\wda-mcp\app`, instala uv si falta, registra el MCP en **Claude Code** y **Copilot CLI** (los que estén instalados) y termina con `--doctor`. Para actualizar, se corre lo mismo.
+
+Copilot en VS Code o Visual Studio no se registra solo: agrega a su `mcp.json` (VS Code) o `%USERPROFILE%\.mcp.json` (Visual Studio) `{"servers": {"wda-mcp": {"type": "stdio", "command": "<ruta>\\wda-mcp.exe"}}}` y usa el modo Agente.
 
 Antes, una sola vez:
 

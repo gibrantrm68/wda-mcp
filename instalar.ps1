@@ -31,12 +31,23 @@ if (-not (Test-Path $uvx) -and -not (Get-Command uvx -ErrorAction SilentlyContin
 if (-not (Test-Path $uvx)) { $uvx = 'uvx' }
 & $uvx --managed-python pymobiledevice3 version | Out-Null   # baja Python y pymobiledevice3 ahora y no en el primer uso
 
-Write-Host '3/5 Registrando wda-mcp en Claude Code...'
+Write-Host '3/5 Registrando wda-mcp en Claude Code y Copilot CLI (los que esten instalados)...'
+# Cada cliente MCP guarda su propia lista de servidores. Actualizar = quitar y volver a agregar (add falla si ya existe).
+$clientes = 0
 if (Get-Command claude -ErrorAction SilentlyContinue) {
-    try { claude mcp remove wda-mcp --scope user *> $null } catch { }   # actualizar = quitar y volver a agregar
+    try { claude mcp remove wda-mcp --scope user *> $null } catch { }
     claude mcp add wda-mcp --scope user -- $exe
-} else {
-    Write-Host "   No encontre 'claude'. Cuando instales Claude Code corre: claude mcp add wda-mcp --scope user -- `"$exe`"" -ForegroundColor Yellow
+    $clientes++
+}
+if (Get-Command copilot -ErrorAction SilentlyContinue) {
+    try { copilot mcp remove wda-mcp *> $null } catch { }   # guarda en ~\.copilot\mcp-config.json
+    copilot mcp add wda-mcp -- $exe
+    $clientes++
+}
+if ($clientes -eq 0) {
+    Write-Host "   No encontre Claude Code ni Copilot CLI. Cuando instales uno corre:" -ForegroundColor Yellow
+    Write-Host "     claude mcp add wda-mcp --scope user -- `"$exe`"" -ForegroundColor Yellow
+    Write-Host "     copilot mcp add wda-mcp -- `"$exe`"" -ForegroundColor Yellow
 }
 
 Write-Host '4/5 WDA en el iPhone...'
