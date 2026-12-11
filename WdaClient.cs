@@ -6,6 +6,7 @@ using ModelContextProtocol;
 public sealed class WdaClient(HttpClient http)
 {
     readonly SemaphoreSlim _lock = new(1, 1);   // solo una tool a la vez puede CREAR la sesión
+    readonly SemaphoreSlim _repairLock = new(1, 1); // solo una tool a la vez levanta túnel/WDA
     string? _sessionId;                          // el estado compartido entre todas las tools
 
     // Perilla de ajuste: bajarla si alguna pantalla da timeout en /source.
@@ -58,7 +59,7 @@ public sealed class WdaClient(HttpClient http)
     }
 
     /// <summary>Hace la petición y abre el "sobre" W3C: devuelve "value" o lanza el error que venga dentro.</summary>
-    async Task<JsonNode?> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken ct)
+    async Task<JsonNode?> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken ct, bool repair = true)
     {
         using var req = new HttpRequestMessage(method, path);
         if (body is not null)
@@ -69,6 +70,15 @@ public sealed class WdaClient(HttpClient http)
         {
             using var res = await http.SendAsync(req, ct);
             json = await res.Content.ReadAsStringAsync(ct);
+        }
+        catch (HttpRequestException) when (repair)
+        {
+            // Nadie escucha en el puerto: levantar lo que falte (túnel, DDI, WDA) y reintentar UNA vez.
+            await _repairLock.WaitAsync(ct);
+            try { await IosEnv.EnsureAsync(m => Console.Error.WriteLine($"[wda-mcp] {m}"), ct); }
+            finally { _repairLock.Release(); }
+            _sessionId = null; // un WDA nuevo no conoce la sesión vieja
+            return await SendAsync(method, path, body, ct, repair: false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
         {

@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -9,16 +9,22 @@ if (args is ["--summarize", var xmlFile])
     return;
 }
 
+// Levantar túnel/DDI/WDA a mano, sin Claude: wda-mcp.exe --up
+if (args is ["--up"])
+{
+    await IosEnv.EnsureAsync(Console.WriteLine, default);
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 // stdout es el canal JSON-RPC: TODO log va a stderr.
 builder.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
 
 // Un solo WdaClient para toda la vida del proceso (ahí guardaremos la sesión WDA).
-var wdaUrl = Environment.GetEnvironmentVariable("WDA_URL") ?? "http://127.0.0.1:8100";
 builder.Services.AddSingleton(new WdaClient(new HttpClient
 {
-    BaseAddress = new Uri(wdaUrl),
+    BaseAddress = IosEnv.WdaUrl,
     Timeout = TimeSpan.FromSeconds(30),
 }));
 

@@ -1,0 +1,125 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using ModelContextProtocol;
+
+/// <summary>Levanta en la PC lo que WDA necesita (túnel, DDI, WDA, puerto) usando go-ios.</summary>
+static class IosEnv
+{
+    // En el paquete, ios.exe va junto a wda-mcp.exe; en desarrollo, el del PATH.
+    static readonly string Ios = File.Exists(Path.Combine(AppContext.BaseDirectory, "ios.exe"))
+        ? Path.Combine(AppContext.BaseDirectory, "ios.exe") : "ios";
+
+    public static readonly Uri WdaUrl = new(Environment.GetEnvironmentVariable("WDA_URL") ?? "http://127.0.0.1:8100");
+
+    // Bundle ID del WDA firmado del equipo (profile "WDA - Development").
+    const string WdaBundleId = "com.reyma.qa.wda.xctrunner";
+
+    public static readonly string LogDir = Directory.CreateDirectory(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "wda-mcp", "logs")).FullName;
+
+    /// <summary>Revisa cada pieza en orden y arranca la que falte.</summary>
+    public static async Task EnsureAsync(Action<string> log, CancellationToken ct)
+    {
+        await EnsureTunnelAsync(log, ct);
+        await EnsureDdiAsync(log, ct);
+        await EnsureWdaAsync(log, ct);
+    }
+
+    static async Task EnsureWdaAsync(Action<string> log, CancellationToken ct)
+    {
+        if (await WdaReadyAsync(ct)) { log("WDA: ya respondía."); return; }
+
+        if (!(await RunAsync(Ios, "apps --all", ct)).Contains(WdaBundleId))
+            throw new McpException($"WDA ({WdaBundleId}) no está instalado en el iPhone. Instálalo con: ios install --path=WDA-reyma-firmado.app");
+
+        log("WDA: arrancando en el iPhone y reenviando el puerto...");
+        StartBackground("forward", $"forward {WdaUrl.Port} 8100"); // si ya había uno, este no puede usar el puerto y se cierra solo
+        StartBackground("wda", $"runwda --bundleid={WdaBundleId} --testrunnerbundleid={WdaBundleId} --xctestconfig=WebDriverAgentRunner.xctest");
+        for (var i = 0; i < 30; i++)
+        {
+            await Task.Delay(2000, ct);
+            if (await WdaReadyAsync(ct)) { log("WDA: listo."); return; }
+        }
+        throw new McpException($"WDA no respondió en 60 s. Revisa que el iPhone esté desbloqueado y los logs en {LogDir} (wda.log, forward.log).");
+    }
+
+    static async Task<bool> WdaReadyAsync(CancellationToken ct)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        try { return JsonNode.Parse(await http.GetStringAsync(new Uri(WdaUrl, "status"), ct))?["value"]?["ready"]?.GetValue<bool>() == true; }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested) { return false; }
+    }
+
+    // El DDI (herramientas de desarrollador de Apple) se desmonta en cada reinicio del iPhone; sin él WDA no arranca.
+    // Se monta con pymobiledevice3: `ios image auto` pide la firma a https://gs.apple.com y la red corporativa lo bloquea (502).
+    static async Task EnsureDdiAsync(Action<string> log, CancellationToken ct)
+    {
+        if ((await RunAsync(Ios, "image list", ct)).Contains("\"signature\"")) { log("DDI: ya estaba montado."); return; }
+
+        log("DDI: montando con pymobiledevice3 (la primera vez descarga ~25 MB)...");
+        var output = await RunAsync("uvx", "--managed-python pymobiledevice3 mounter auto-mount", ct, timeoutSeconds: 300);
+        if (output.Contains("DeviceLocked"))
+            throw new McpException("El iPhone está bloqueado y así no deja montar el DDI. Pide a la persona que lo desbloquee y vuelve a intentar.");
+        if (!(await RunAsync(Ios, "image list", ct)).Contains("\"signature\""))
+            throw new McpException($"No se pudo montar el DDI. Salida de pymobiledevice3:\n{output.Trim()}");
+        log("DDI: listo.");
+    }
+
+    static async Task EnsureTunnelAsync(Action<string> log, CancellationToken ct)
+    {
+        if (await TunnelUpAsync(ct)) { log("Túnel: ya estaba arriba."); return; }
+
+        log("Túnel: arrancando (userspace, sin Admin)...");
+        StartBackground("tunnel", "tunnel start --userspace");
+        for (var i = 0; i < 15; i++)
+        {
+            await Task.Delay(1000, ct);
+            if (await TunnelUpAsync(ct)) { log("Túnel: listo."); return; }
+        }
+        throw new McpException($"El túnel no arrancó en 15 s (¿iPhone conectado por cable y con 'Confiar'?). Log: {Path.Combine(LogDir, "tunnel.log")}");
+    }
+
+    // `ios tunnel ls` termina con un arreglo JSON: [] o error sin túnel, [{udid, rsdPort...}] con túnel.
+    static async Task<bool> TunnelUpAsync(CancellationToken ct) =>
+        (await RunAsync(Ios, "tunnel ls", ct)).Split('\n').LastOrDefault(l => l.StartsWith('[')) is { } arr
+        && JsonNode.Parse(arr) is JsonArray { Count: > 0 };
+
+    /// <summary>Comando corto: espera a que termine y devuelve stdout + stderr.</summary>
+    static async Task<string> RunAsync(string exe, string args, CancellationToken ct, int timeoutSeconds = 30)
+    {
+        using var p = Start(exe, args);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+        try
+        {
+            var err = p.StandardError.ReadToEndAsync(cts.Token);
+            var output = await p.StandardOutput.ReadToEndAsync(cts.Token);
+            await p.WaitForExitAsync(cts.Token);
+            return output + await err;
+        }
+        catch (OperationCanceledException) { p.Kill(entireProcessTree: true); throw; }
+    }
+
+    /// <summary>Proceso de larga vida (túnel, WDA, puerto). Va por cmd para mandar su salida a un log: NUNCA debe heredar
+    /// nuestro stdin/stdout, que son el canal JSON-RPC. Sobrevive a wda-mcp: la siguiente sesión lo encuentra arriba.
+    /// UseShellExecute = no hereda NINGÚN handle: con herencia mantenía abierto nuestro stdout y el cliente MCP
+    /// nunca veía que wda-mcp había terminado.</summary>
+    static void StartBackground(string name, string args) =>
+        Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{Ios}\" {args} < nul > \"{Path.Combine(LogDir, name + ".log")}\" 2>&1\"")
+        {
+            UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
+        })?.Dispose();
+
+    static Process Start(string exe, string args)
+    {
+        try
+        {
+            return Process.Start(new ProcessStartInfo(exe, args)
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+            })!;
+        }
+        catch (Win32Exception) { throw new McpException(exe == "uvx" ? "No encontré uvx: instala uv (winget install astral-sh.uv) y abre una terminal nueva." : $"No encontré {exe}. Instala go-ios o pon ios.exe junto a wda-mcp.exe."); }
+    }
+}
