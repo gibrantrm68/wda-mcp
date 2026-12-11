@@ -16,6 +16,13 @@ if (args is ["--up"])
     return;
 }
 
+// Diagnóstico sin Claude: wda-mcp.exe --doctor
+if (args is ["--doctor"])
+{
+    Console.Write(await IosEnv.DoctorAsync(default));
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 // stdout es el canal JSON-RPC: TODO log va a stderr.

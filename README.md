@@ -14,12 +14,16 @@ Claude Code ──stdio (JSON-RPC)──> wda-mcp.exe ──HTTP (W3C WebDriver)
 
 - Windows (las capturas se redimensionan con `System.Drawing`).
 - .NET SDK 10.
-- iPhone con WDA corriendo (probado con WDA 13.1.3, iOS 26) y el puerto reenviado a la PC, por ejemplo con [go-ios](https://github.com/danielpaulus/go-ios):
-  ```powershell
-  ios runwda --bundleid=com.reyma.qa.wda.xctrunner --testrunnerbundleid=com.reyma.qa.wda.xctrunner --xctestconfig=WebDriverAgentRunner.xctest
-  ios forward 8100 8100
-  ```
-  El WDA del equipo está firmado con el bundle ID `com.reyma.qa.wda.xctrunner` y el profile "WDA - Development".
+- [go-ios](https://github.com/danielpaulus/go-ios) (`ios.exe` en el PATH o junto a `wda-mcp.exe`) y [uv](https://docs.astral.sh/uv/) (para montar el DDI con pymobiledevice3).
+- iPhone con Modo Desarrollador, confiado en la PC y con el WDA del equipo instalado (bundle ID `com.reyma.qa.wda.xctrunner`, profile "WDA - Development"; probado con WDA 13.1.3, iOS 26).
+
+**No hace falta arrancar nada a mano.** Si WDA no responde, `wda-mcp` levanta lo que falte y reintenta:
+
+1. Túnel: `ios tunnel start --userspace` (sin Admin ni `wintun.dll`).
+2. DDI: `uvx pymobiledevice3 mounter auto-mount`, solo tras reiniciar el iPhone y con el iPhone desbloqueado. No se usa `ios image auto` porque pide la firma a `https://gs.apple.com` y la red corporativa lo bloquea.
+3. WDA: `ios runwda` + `ios forward 8100 8100`.
+
+Quedan corriendo en segundo plano (sobreviven a la sesión de Claude) con logs en `%LOCALAPPDATA%\wda-mcp\logs`. Desde una terminal: `wda-mcp.exe --up` levanta todo y `wda-mcp.exe --doctor` diagnostica.
 
 ## Compilar y registrar
 
@@ -30,7 +34,7 @@ dotnet publish -c Release -o publish
 claude mcp add wda-mcp --scope user -e WDA_URL=http://127.0.0.1:8100 -- "<ruta>\publish\wda-mcp.exe"
 ```
 
-Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conectado con 9 tools.
+Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conectado con 10 tools.
 
 ¿Por qué dos copias? Mientras una sesión de Claude Code tenga el servidor abierto, Windows bloquea su `.exe`. Con la copia en `publish\`, `dotnet build` (que escribe en `bin\`) nunca choca con Claude Code:
 
@@ -48,6 +52,7 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 
 | Tool | Qué hace |
 |---|---|
+| `ios_doctor` | Diagnóstico sin cambiar nada: go-ios, uv, iPhone conectado y confiado, Modo Desarrollador, WDA instalado, túnel, DDI y WDA. Cada falla dice cómo arreglarla. |
 | `ios_status` | Estado de WDA, app en primer plano, si el iPhone está bloqueado (`locked`) y settings de la sesión. Úsala primero. |
 | `ios_screenshot` | Captura PNG escalada a **puntos** de iOS: un píxel = un punto, así que sus coordenadas sirven tal cual para tocar. Si sale toda negra (pantalla apagada o bloqueada), lo avisa. |
 | `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`, con marcas `(foco)`, `(deshabilitado)` y `placeholder="..."`. Si hay una alerta de iOS abierta, la muestra arriba con sus botones. |
@@ -58,7 +63,7 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 | `ios_unlock` | Enciende y desbloquea; si hay código de bloqueo, avisa que lo haga una persona. |
 | `ios_launch_app` | Trae una app al frente por `bundle_id` sin reiniciarla (conserva el estado de apps de Hot Restart). |
 
-Las tres primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el teléfono no, así que Claude Code pide permiso antes de usarlas.
+Las cuatro primeras son de solo lectura (`readOnlyHint`); las que actúan sobre el teléfono no, así que Claude Code pide permiso antes de usarlas.
 
 ## Decisiones de diseño
 

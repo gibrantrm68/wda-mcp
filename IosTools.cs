@@ -37,6 +37,11 @@ public static class IosTools
         }.ToJsonString();
     }
 
+    [McpServerTool(Name = "ios_doctor", ReadOnly = true)]
+    [Description("Diagnostica la conexión con el iPhone sin cambiar nada: go-ios, uv, iPhone conectado y confiado, Modo Desarrollador, " +
+                 "WDA instalado, túnel, DDI y WDA respondiendo. Cada falla trae cómo arreglarla. Úsala si otra tool dice que WDA no responde.")]
+    public static Task<string> Doctor(CancellationToken ct) => IosEnv.DoctorAsync(ct);
+
     [McpServerTool(Name = "ios_unlock", Idempotent = true, Destructive = false)]
     [Description("Enciende la pantalla y desbloquea el iPhone si está bloqueado (ios_status dice locked: true). " +
                  "Si el iPhone tiene código, solo enciende la pantalla: pídele al usuario que lo desbloquee en el teléfono.")]

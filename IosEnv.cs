@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 using ModelContextProtocol;
 
@@ -24,6 +25,45 @@ static class IosEnv
         await EnsureTunnelAsync(log, ct);
         await EnsureDdiAsync(log, ct);
         await EnsureWdaAsync(log, ct);
+    }
+
+    /// <summary>Revisa todo en orden de dependencia, sin arrancar nada. Se detiene en la primera falla que bloquea a las demás.</summary>
+    public static async Task<string> DoctorAsync(CancellationToken ct)
+    {
+        var report = new StringBuilder();
+        // problem() devuelve null si está bien, o el texto de qué hacer. auto = pieza que wda-mcp levanta sola.
+        async Task<bool> Check(string what, Func<Task<string?>> problem, bool auto = false)
+        {
+            string? p;
+            try { p = await problem(); } catch (McpException ex) { p = ex.Message; }
+            report.AppendLine(p is null ? $"OK       {what}" : $"{(auto ? "APAGADO" : "FALLA"),-8} {what}: {p}");
+            return p is null;
+        }
+        string? Unless(bool ok, string fix) => ok ? null : fix;
+        string? device = null;
+
+        var ok = await Check("go-ios", async () => Unless((await RunAsync(Ios, "version", ct)).Contains("version"), "ios.exe no respondió."))
+              && await Check("uv (para montar el DDI)", async () => Unless((await RunAsync("uvx", "--version", ct)).Contains("uvx"), "uvx no respondió."))
+              && await Check("iPhone conectado", async () => Unless(!(await RunAsync(Ios, "list", ct)).Contains("\"deviceList\":[]"),
+                     "no veo ningún iPhone. Conéctalo por cable y desbloquéalo; si nunca aparece, instala 'Dispositivos Apple' (Microsoft Store) o iTunes."))
+              && await Check("iPhone confía en esta PC", async () =>
+                 {
+                     var info = (await RunAsync(Ios, "info", ct)).Split('\n').FirstOrDefault(l => l.Contains("\"DeviceName\"")) is { } l ? JsonNode.Parse(l) : null;
+                     device = info?["DeviceName"] is { } n ? $"{n}, iOS {info["ProductVersion"]}" : null;
+                     return Unless(device is not null, "desbloquea el iPhone y toca 'Confiar' en el aviso que aparece al conectarlo.");
+                 })
+              && await Check("Modo Desarrollador", async () => Unless((await RunAsync(Ios, "devmode get", ct)).Contains("\"DeveloperModeEnabled\":true"),
+                     "actívalo en Ajustes > Privacidad y seguridad > Modo de desarrollador (el iPhone se reinicia)."))
+              && await Check($"WDA instalado ({WdaBundleId})", async () => Unless((await RunAsync(Ios, "apps --all", ct)).Contains(WdaBundleId),
+                     "instálalo con: ios install --path=WDA-reyma-firmado.app"));
+        if (ok)
+        {
+            const string hint = "se levanta solo al usar cualquier tool (o con wda-mcp.exe --up).";
+            await Check("Túnel", async () => Unless(await TunnelUpAsync(ct), $"{hint} Log: {Path.Combine(LogDir, "tunnel.log")}"), auto: true);
+            await Check("DDI montado", async () => Unless((await RunAsync(Ios, "image list", ct)).Contains("\"signature\""), $"{hint} Requiere el iPhone desbloqueado."), auto: true);
+            await Check($"WDA responde en {WdaUrl}", async () => Unless(await WdaReadyAsync(ct), $"{hint} Logs: wda.log y forward.log en {LogDir}"), auto: true);
+        }
+        return (device is null ? "" : $"iPhone: {device}\n") + report;
     }
 
     static async Task EnsureWdaAsync(Action<string> log, CancellationToken ct)
