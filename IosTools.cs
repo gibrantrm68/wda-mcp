@@ -158,13 +158,16 @@ public static class IosTools
                  "del primer elemento EN PANTALLA que coincida, en orden del árbol. Si el mismo texto aparece varias veces, usa coordenadas para elegir. " +
                  "Si el teclado o un selector de ruedas tapa el elemento, no lo toca y lo dice: ciérralo con ios_hide_keyboard. " +
                  "Listas y carruseles a veces no cargan lo que está fuera de pantalla: no existe hasta que deslizas con ios_swipe. " +
-                 "Un toque que abre una pantalla pesada puede tardar varios segundos en responder.")]
+                 "Un toque que abre una pantalla pesada puede tardar varios segundos en responder. " +
+                 "wait_for espera, en la misma llamada, lo que debe salir después (pantalla, popup, aviso): úsalo para avisos que duran 2-4 s.")]
     public static async Task<string> Tap(WdaClient wda,
         [Description("X en puntos.")] double? x = null,
         [Description("Y en puntos.")] double? y = null,
         [Description("Accessibility id exacto (AutomationId en MAUI).")] string? name = null,
         [Description("Texto visible del elemento; basta con una parte.")] string? label = null,
         [Description("true = doble toque (dos toques a 50 ms), para lo que la app abre con doble toque. Dos ios_tap seguidos NO sirven: llegan con segundos de diferencia.")] bool double_tap = false,
+        [Description("Opcional: name o parte del texto que debe aparecer tras el toque; varias opciones con | (ej. \"detalle_acciones|popup_error_mensaje\"). " +
+                     "Espera hasta 30 s y dice cuál salió y su texto. Un aviso que dura 2-4 s se pierde si lo buscas en otra llamada.")] string? wait_for = null,
         CancellationToken ct = default)
     {
         var target = "coordenadas";
@@ -181,7 +184,62 @@ public static class IosTools
         // MISMA secuencia (flujo 04: abre la Bitácora del detalle; probado en vivo).
         if (double_tap) await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up, Pause(50), Down, Pause(50), Up);
         else await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up);
-        return $"{(double_tap ? "Hice doble toque en" : "Toqué")} {target} en ({px},{py}).";
+        var done = $"{(double_tap ? "Hice doble toque en" : "Toqué")} {target} en ({px},{py}).";
+        if (wait_for is null) return done;
+        var (ok, waited) = await WaitForAsync(wda, wait_for, false, 30, ct);
+        return ok ? $"{done} {waited}" : $"{done} OJO: {waited} El toque SÍ se hizo: revisa con ios_ui_tree antes de repetirlo.";
+    }
+
+    [McpServerTool(Name = "ios_wait", ReadOnly = true)]
+    [Description("Espera a que aparezca (o con gone=true, a que ya no esté) un elemento: name exacto o parte de su texto; varias opciones con | " +
+                 "(ej. \"campo_cliente|popup_error_mensaje\": la que salga primero). Como extendedWaitUntil de Maestro: pregunta a WDA cada ~0.5 s " +
+                 "sin bajar el árbol, mucho más barato que repetir ios_ui_tree. Para lo que sale justo después de un toque usa wait_for de ios_tap: " +
+                 "un aviso de 2-4 s se pierde entre dos llamadas. Si el texto YA está (ej. \"Cliente\" en el título \"Nuevo Cliente\"), regresa al instante: " +
+                 "espera algo que solo exista después.")]
+    public static async Task<string> Wait(WdaClient wda,
+        [Description("name exacto o parte del texto visible; opciones separadas por |.")] string text,
+        [Description("true = esperar a que ya no esté ninguno (ej. un popup que se cierra).")] bool gone = false,
+        [Description("Máximo a esperar en segundos (default 30).")] int timeout_s = 30,
+        CancellationToken ct = default)
+    {
+        var (ok, msg) = await WaitForAsync(wda, text, gone, timeout_s, ct);
+        return ok ? msg : throw new McpException(msg);
+    }
+
+    /// <summary>Espera a que exista (o ya no) un elemento cuyo name sea una de las opciones o cuyo label la contenga.
+    /// /element (singular) se detiene en la primera coincidencia: ~0.2-0.5 s por consulta.</summary>
+    static async Task<(bool Ok, string Message)> WaitForAsync(WdaClient wda, string text, bool gone, int timeoutS, CancellationToken ct)
+    {
+        var options = text.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (options.Length == 0) throw new McpException("Da el name o el texto a esperar.");
+        var query = new JsonObject
+        {
+            ["using"] = "predicate string",
+            ["value"] = string.Join(" OR ", options.Select(o => o.Replace("'", "\\'")).Select(o => $"name == '{o}' OR label CONTAINS '{o}'")),
+        };
+        var what = string.Join(" o ", options.Select(o => $"\"{o}\""));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            string? id;
+            try { id = ElementId(await wda.SessionAsync(HttpMethod.Post, "/element", query, ct)); }
+            catch (WdaException e) when (e.Error == "no such element") { id = null; }
+            var secs = $"{clock.Elapsed.TotalSeconds:0.0} s";
+            if (gone && id is null) return (true, $"Ya no está {what} ({secs}).");
+            if (!gone && id is not null)
+            {
+                var label = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/label", ct: ct))?.ToString();
+                var name = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/name", ct: ct))?.ToString();
+                var r = await RectAsync(wda, id, ct);
+                var (sw, sh) = await ScreenAsync(wda, ct);
+                var off = r.CenterX < 0 || r.CenterX > sw || r.CenterY < 0 || r.CenterY > sh ? " (fuera de pantalla: desliza para verlo)" : "";
+                return (true, $"Apareció{(name is { Length: > 0 } && name != label ? $" name={name}" : "")} \"{Printable(label ?? "")}\" " +
+                              $"@{r.X:0},{r.Y:0},{r.W:0},{r.H:0}{off} a los {secs}.");
+            }
+            if (clock.Elapsed.TotalSeconds >= timeoutS)
+                return (false, gone ? $"{what} seguía ahí tras {timeoutS} s." : $"No apareció {what} en {timeoutS} s.");
+            await Task.Delay(300, ct);
+        }
     }
 
     [McpServerTool(Name = "ios_swipe")]
