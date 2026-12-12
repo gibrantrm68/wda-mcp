@@ -254,6 +254,11 @@ public static class IosTools
         if (text != "") await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(text) }, ct);
 
         var value = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        // iOS suele desplazar la página para que el campo quede encima del teclado, pero no siempre: Ciudad (autocompletado
+        // al fondo de Nuevo Cliente) quedó debajo, con sus sugerencias, y no había cómo verlas. Decirlo (~0.4 s).
+        if (await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) is { Rect: var kb } && (await RectAsync(wda, id, ct)).CenterY >= kb.Y)
+            return $"El campo ahora dice: \"{value}\". OJO: el campo quedó DEBAJO del teclado (la app no lo desplazó): no se ve, ni lo que " +
+                   "aparezca junto a él (sugerencias, errores). Puede ser un bug de la app; ciérralo con ios_hide_keyboard para ver el campo.";
         return $"El campo ahora dice: \"{value}\"";
     }
 
@@ -409,7 +414,7 @@ public static class IosTools
     }
 
     [McpServerTool(Name = "ios_hide_keyboard", Idempotent = true, Destructive = false)]
-    [Description("Cierra el teclado (con su tecla de confirmar aceptar/Done/Listo/Return) o el selector de ruedas de fecha/hora " +
+    [Description("Cierra el teclado (con su tecla de confirmar aceptar/Done/Listo/Return/Search) o el selector de ruedas de fecha/hora " +
                  "(con el ✓ de su barra). Úsala cuando tapen lo que necesitas tocar o leer; en campos numéricos y selectores también " +
                  "confirma el valor. Tocar etiquetas NO siempre lo cierra.")]
     public static async Task<string> HideKeyboard(WdaClient wda, CancellationToken ct = default)
@@ -423,7 +428,8 @@ public static class IosTools
             await wda.SessionAsync(HttpMethod.Post, $"/element/{keyboard}/elements", new JsonObject
             {
                 ["using"] = "predicate string",
-                ["value"] = "type == 'XCUIElementTypeButton' AND name IN {'aceptar','Aceptar','Done','Listo','Return','Intro','OK'}",
+                // "Search": tecla lupa de los autocompletados (Ciudad en Nuevo Cliente). Sin Go/Send: enviarían formularios.
+                ["value"] = "type == 'XCUIElementTypeButton' AND name IN {'aceptar','Aceptar','Done','Listo','Return','Intro','OK','Search','Buscar'}",
             }, ct) is JsonArray { Count: > 0 } keys)
         {
             var key = await RectAsync(wda, ElementId(keys[0]), ct);

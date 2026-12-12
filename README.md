@@ -78,9 +78,9 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 | `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`, con marcas `(foco)`, `(deshabilitado)` y `placeholder="..."`. Si hay una alerta de iOS abierta, la muestra arriba con sus botones. |
 | `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible: primero exacto, luego parcial). Solo toca elementos que estén en pantalla y se vean (no recortados por su scroll). `double_tap` hace doble toque. |
 | `ios_swipe` | Desliza de (x1,y1) a (x2,y2). ~300 ms = scroll con inercia; 800–1500 ms = arrastre preciso. Avisa si iOS tomó el gesto (Centro de notificaciones, pantalla de inicio). |
-| `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. |
+| `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. Avisa si el campo quedó debajo del teclado (la app no lo desplazó). |
 | `ios_picker` | Gira las ruedas de un selector de fecha/hora/lista (las líneas `PickerWheel` del árbol) a los textos dados, de izquierda a derecha. Avisa si una rueda no llegó o si iOS la ajustó (día 31 en noviembre). |
-| `ios_hide_keyboard` | Cierra el teclado con su tecla de confirmar (aceptar/Done) o, en teclados numéricos, campos de varias líneas y selectores de ruedas, con el botón ✓ de su barra. |
+| `ios_hide_keyboard` | Cierra el teclado con su tecla de confirmar (aceptar/Done/Search) o, en teclados numéricos, campos de varias líneas y selectores de ruedas, con el botón ✓ de su barra. |
 | `ios_alert` | Responde una alerta (de iOS, como los permisos, o de la app) tocando el botón con ese texto. |
 | `ios_unlock` | Enciende y desbloquea; si hay código de bloqueo, avisa que lo haga una persona. |
 | `ios_launch_app` | Trae una app al frente por `bundle_id` sin reiniciarla (conserva el estado de apps de Hot Restart). |
