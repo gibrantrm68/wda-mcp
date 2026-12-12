@@ -80,10 +80,18 @@ public sealed class WdaClient(HttpClient http)
             _sessionId = null; // un WDA nuevo no conoce la sesión vieja
             return await SendAsync(method, path, body, ct, repair: false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // WDA no contesta un toque hasta que la app lo procesa: si la app arma una pantalla pesada en el hilo principal,
+            // tarda (13-19 s vistos en Orangerie Debug). Decir "no responde" invitaba a repetir un toque que SÍ ocurrió.
+            throw new McpException($"WDA tardó más de {http.Timeout.TotalSeconds:0} s en responder {path.TrimStart('/')}. Casi siempre es la app " +
+                "ocupada (armando una pantalla pesada): si era un toque o un texto, probablemente YA se hizo. Espera unos segundos y revisa " +
+                "con ios_ui_tree antes de repetirlo; si WDA sigue sin responder, usa ios_doctor.");
+        }
+        catch (HttpRequestException ex)
         {
             // McpException: su mensaje SÍ llega al agente (otras excepciones se ocultan como error genérico).
-            throw new McpException($"WDA no responde en {http.BaseAddress}{path.TrimStart('/')}: {ex.Message}");
+            throw new McpException($"WDA no responde en {http.BaseAddress}{path.TrimStart('/')}: {ex.Message}. Revisa con ios_doctor.");
         }
 
         var value = JsonNode.Parse(json)?["value"]?.DeepClone();

@@ -132,7 +132,10 @@ public static class IosTools
                  "Omite lo que está fuera de pantalla y lo TAPADO por popups, sheets, listas desplegables o el teclado " +
                  "(la cabecera dice cuántos se omitieron); el teclado abierto aparece como una sola línea Keyboard. " +
                  "Es una foto del instante: si ves un ActivityIndicator (\"In progress\") o esperabas un cambio que aún no aparece " +
-                 "(listas de sugerencias, cargas, animaciones), vuelve a llamarla. Si algo no cuadra, confírmalo con ios_screenshot.")]
+                 "(listas de sugerencias, cargas, animaciones), vuelve a llamarla. Si algo no cuadra, confírmalo con ios_screenshot. " +
+                 "Un selector de fecha/hora sale como líneas PickerWheel value=\"...\": cámbialo con ios_picker. " +
+                 "Controles sin texto accesible (íconos, algunos botones) faltan o salen sin nombre (ej. Button @x,y,ancho,alto): " +
+                 "si la captura muestra algo que aquí no aparece, tócalo con ios_tap en las coordenadas de la captura.")]
     public static async Task<string> UiTree(WdaClient wda, CancellationToken ct)
     {
         // Calcular "visible" es lo caro en WDA: en el calendario de Eventos, 31 s con él vs 0.7 s sin él.
@@ -152,8 +155,9 @@ public static class IosTools
     [Description("Toca la pantalla del iPhone como un dedo. Dos formas: (x, y) en PUNTOS, tal cual salen de ios_screenshot o ios_ui_tree; " +
                  "o name (accessibility id exacto) / label (texto visible: primero busca el texto exacto y, si no hay, una parte): se toca el centro " +
                  "del primer elemento EN PANTALLA que coincida, en orden del árbol. Si el mismo texto aparece varias veces, usa coordenadas para elegir. " +
-                 "TECLADO: si está abierto (ios_ui_tree muestra elementos Key), el primer toque fuera de un campo puede SOLO cerrarlo sin llegar al botón; " +
-                 "ciérralo primero tocando un texto/etiqueta neutral, o verifica con ios_ui_tree que el toque tuvo efecto.")]
+                 "Si el teclado o un selector de ruedas tapa el elemento, no lo toca y lo dice: ciérralo con ios_hide_keyboard. " +
+                 "Listas y carruseles a veces no cargan lo que está fuera de pantalla: no existe hasta que deslizas con ios_swipe. " +
+                 "Un toque que abre una pantalla pesada puede tardar varios segundos en responder.")]
     public static async Task<string> Tap(WdaClient wda,
         [Description("X en puntos.")] double? x = null,
         [Description("Y en puntos.")] double? y = null,
@@ -271,13 +275,12 @@ public static class IosTools
             : [new() { ["using"] = "predicate string", ["value"] = $"label == '{escaped}'" },
                new() { ["using"] = "predicate string", ["value"] = $"label CONTAINS '{escaped}'" }];
 
-        var screen = (await wda.SessionAsync(HttpMethod.Get, "/wda/screen", ct: ct))?["screenSize"]
-            ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
-        double sw = screen["width"]!.GetValue<double>(), sh = screen["height"]!.GetValue<double>();
+        var (sw, sh) = await ScreenAsync(wda, ct);
 
-        // Con el teclado abierto, lo que queda debajo de su borde no se puede tocar: el toque cae en una tecla
-        // (flujo 09: "Cantidad de personas" quedó bajo el teclado y el toque escribió una "V").
-        var visibleBottom = await KeyboardTopAsync(wda, ct) ?? sh;
+        // Con el teclado (o un selector de ruedas) abierto, lo que queda debajo de su borde no se puede tocar: el toque cae
+        // en una tecla (flujo 09: "Cantidad de personas" quedó bajo el teclado y el toque escribió una "V"). Solo se consulta
+        // para elementos de la mitad de abajo, la única zona que pueden tapar: cuesta ~0.3-0.7 s en WDA.
+        double? visibleBottom = null;
 
         int total = 0, underKeyboard = 0;
         foreach (var query in queries)
@@ -289,34 +292,94 @@ public static class IosTools
                 var id = ElementId(el);
                 var r = await RectAsync(wda, id, ct);
                 if (r.CenterX < 0 || r.CenterX > sw || r.CenterY < 0 || r.CenterY > sh) continue;
-                if (r.CenterY >= visibleBottom) { underKeyboard++; continue; }
+                if (r.CenterY > sh / 2 && r.CenterY >= (visibleBottom ??= (await InputViewAsync(wda, sh, ct))?.Top ?? sh)) { underKeyboard++; continue; }
                 return (id!, r);
             }
         }
         var what = name is not null ? $"name = {name}" : $"label ~ {label}";
-        throw new McpException(total == 0 ? $"Ningún elemento coincide con {what}."
-            : underKeyboard > 0 ? $"{what} está tapado por el teclado: ciérralo con ios_hide_keyboard y vuelve a intentar."
+        throw new McpException(total == 0
+                ? $"Ningún elemento coincide con {what}. Si debería existir, puede estar fuera de pantalla en una lista o carrusel " +
+                  "que no lo carga hasta que se ve: desliza con ios_swipe y vuelve a intentar."
+            : underKeyboard > 0 ? $"{what} está tapado por el teclado o el selector de abajo: ciérralo con ios_hide_keyboard y vuelve a intentar."
             : $"Hay elementos que coinciden con {what}, pero ninguno está en pantalla; usa ios_swipe para llegar a él.");
     }
 
-    /// <summary>Borde superior del teclado, o null si no hay teclado abierto.</summary>
-    static async Task<double?> KeyboardTopAsync(WdaClient wda, CancellationToken ct) =>
-        await wda.SessionAsync(HttpMethod.Post, "/elements",
-            new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeKeyboard" }, ct) is JsonArray { Count: > 0 } k
-            ? (await RectAsync(wda, ElementId(k[0]), ct)).Y : null;
+    static async Task<(double W, double H)> ScreenAsync(WdaClient wda, CancellationToken ct)
+    {
+        var screen = (await wda.SessionAsync(HttpMethod.Get, "/wda/screen", ct: ct))?["screenSize"]
+            ?? throw new McpException("WDA no devolvió el tamaño de pantalla.");
+        return (screen["width"]!.GetValue<double>(), screen["height"]!.GetValue<double>());
+    }
+
+    /// <summary>Lo que ocupa la parte de abajo al editar: el teclado o un selector de ruedas (fecha/hora) que la app muestra
+    /// en su lugar, con la barra de botones que suele llevar encima. null si no hay ninguno.</summary>
+    static async Task<(double Top, bool Keyboard)?> InputViewAsync(WdaClient wda, double screenHeight, CancellationToken ct)
+    {
+        (double Top, bool Keyboard)? view = await FirstRectAsync(wda, "XCUIElementTypeKeyboard", ct) is { } k ? (k.Y, true)
+            // Un Picker solo cuenta si está pegado abajo (en lugar del teclado); uno dentro del formulario no tapa nada.
+            : await FirstRectAsync(wda, "XCUIElementTypePicker", ct) is { } p && p.Y + p.H >= screenHeight - 1 ? (p.Y, false) : null;
+        // La barra (✓, flechas) justo encima también tapa: en el flujo 09 "Observaciones" quedaba bajo ella.
+        if (view is { } v && await FirstRectAsync(wda, "XCUIElementTypeToolbar", ct) is { } bar && Math.Abs(bar.Y + bar.H - v.Top) < 2)
+            view = (bar.Y, v.Keyboard);
+        return view;
+    }
+
+    static async Task<Rect?> FirstRectAsync(WdaClient wda, string type, CancellationToken ct) =>
+        await wda.SessionAsync(HttpMethod.Post, "/elements", new JsonObject { ["using"] = "class name", ["value"] = type }, ct)
+            is JsonArray { Count: > 0 } found ? await RectAsync(wda, ElementId(found[0]), ct) : null;
+
+    [McpServerTool(Name = "ios_picker", Destructive = false)]
+    [Description("Elige valores en un selector de ruedas de iOS (fecha, hora o lista), que aparece en lugar del teclado al tocar ciertos campos. " +
+                 "ios_ui_tree lo muestra como líneas PickerWheel value=\"...\", de izquierda a derecha. Pasa un valor por rueda escrito tal como " +
+                 "se ve (ej. [\"1\", \"Noviembre\", \"2026\"]); \"\" deja esa rueda igual. Después confírmalo con ios_hide_keyboard (toca el ✓ de la barra).")]
+    public static async Task<string> Picker(WdaClient wda,
+        [Description("Un valor por rueda, de izquierda a derecha, con el texto exacto que muestra la rueda; \"\" = no cambiarla.")] string[] values,
+        CancellationToken ct = default)
+    {
+        var wheels = new List<(string Id, Rect Rect)>();
+        foreach (var w in await wda.SessionAsync(HttpMethod.Post, "/elements",
+                     new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypePickerWheel" }, ct) as JsonArray ?? [])
+            wheels.Add((ElementId(w)!, await RectAsync(wda, ElementId(w), ct)));
+        if (wheels.Count == 0) throw new McpException("No hay ningún selector de ruedas abierto: primero toca el campo (fecha, hora...) con ios_tap.");
+        if (values.Length > wheels.Count) throw new McpException($"El selector tiene {wheels.Count} ruedas y mandaste {values.Length} valores.");
+        wheels.Sort((a, b) => a.Rect.X.CompareTo(b.Rect.X));
+
+        async Task<string> ValueOf(string id) => (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        for (var i = 0; i < values.Length; i++)
+        {
+            if (values[i] == "") continue;
+            // WDA gira la rueda hasta ese texto exacto (XCUIElement adjustToPickerWheelValue). Con un texto que no existe
+            // puede responder OK sin moverla ("Octubr" en vivo): por eso se compara con lo que quedó.
+            try { await wda.SessionAsync(HttpMethod.Post, $"/element/{wheels[i].Id}/value", new JsonObject { ["value"] = new JsonArray(values[i]) }, ct); }
+            catch (WdaException) { }
+            if (await ValueOf(wheels[i].Id) is var got && got != values[i])
+                throw new McpException($"La rueda {i + 1} no llegó a \"{values[i]}\" (quedó en \"{got}\"): " +
+                                       "usa el texto exacto que muestra la rueda en ios_ui_tree (ej. \"Noviembre\", no \"nov\").");
+        }
+        // Una rueda puede moverse sola al cambiar otra: día 31 + "Noviembre" deja el día en 30 (visto en vivo).
+        var now = new List<string>();
+        for (var i = 0; i < wheels.Count; i++)
+        {
+            var got = await ValueOf(wheels[i].Id);
+            now.Add(i < values.Length && values[i] != "" && got != values[i] ? $"\"{got}\" (pediste \"{values[i]}\": iOS la ajustó)" : $"\"{got}\"");
+        }
+        return $"Ruedas ahora: {string.Join(", ", now)}. Confírmalo con ios_hide_keyboard si la app tiene botón ✓.";
+    }
 
     [McpServerTool(Name = "ios_hide_keyboard", Idempotent = true, Destructive = false)]
-    [Description("Cierra el teclado tocando su tecla de confirmar (aceptar/Done/Listo/Return). Úsala cuando el teclado tape lo que " +
-                 "necesitas tocar o leer; en campos numéricos también confirma el valor. Tocar etiquetas NO siempre lo cierra.")]
+    [Description("Cierra el teclado (con su tecla de confirmar aceptar/Done/Listo/Return) o el selector de ruedas de fecha/hora " +
+                 "(con el ✓ de su barra). Úsala cuando tapen lo que necesitas tocar o leer; en campos numéricos y selectores también " +
+                 "confirma el valor. Tocar etiquetas NO siempre lo cierra.")]
     public static async Task<string> HideKeyboard(WdaClient wda, CancellationToken ct = default)
     {
-        if (await KeyboardTopAsync(wda, ct) is null) return "No había teclado abierto.";
+        var (_, sh) = await ScreenAsync(wda, ct);
+        if (await InputViewAsync(wda, sh, ct) is not { } view) return "No había teclado ni selector abierto.";
         // El genérico (sin keyNames) falla con teclados en español: la tecla intro se llama "aceptar" (visto en vivo).
         // En un campo de varias líneas (TextView) esa tecla agrega un salto de línea en vez de cerrar: ahí, solo la barra.
         var focused = await ActiveIdAsync(wda, ct);
         var multiline = focused is not null &&
             (await wda.SessionAsync(HttpMethod.Get, $"/element/{focused}/name", ct: ct))?.ToString() == "XCUIElementTypeTextView";
-        if (!multiline) try
+        if (view.Keyboard && !multiline) try
         {
             await wda.SessionAsync(HttpMethod.Post, "/wda/keyboard/dismiss", new JsonObject
             {
@@ -334,12 +397,13 @@ public static class IosTools
             foreach (var b in await wda.SessionAsync(HttpMethod.Post, $"/element/{ElementId(bar)}/elements",
                          new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeButton" }, ct) as JsonArray ?? [])
                 buttons.Add(await RectAsync(wda, ElementId(b), ct));
+        var what = view.Keyboard ? "el teclado" : "el selector";
         if (buttons.Count == 0)
-            throw new McpException("El teclado no tiene tecla de confirmar ni barra con botón ✓. Mira ios_screenshot y toca lo que la app use para cerrarlo.");
+            throw new McpException($"{what} no tiene tecla de confirmar ni barra con botón ✓. Mira ios_screenshot y toca lo que la app use para cerrarlo.");
 
         var ok = buttons.MaxBy(r => r.X);
         await FingerAsync(wda, ct, Move((int)Math.Round(ok.CenterX), (int)Math.Round(ok.CenterY), 0), Down, Pause(50), Up);
-        return $"Cerré el teclado con el botón de su barra en ({ok.CenterX:0},{ok.CenterY:0}).";
+        return $"Cerré {what} con el botón de su barra en ({ok.CenterX:0},{ok.CenterY:0}).";
     }
 
     // W3C identifica cada elemento con esta clave fija (sí, es literalmente ese GUID).
