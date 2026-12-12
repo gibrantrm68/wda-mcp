@@ -568,13 +568,17 @@ public static class IosTools
             if (IsUseful(e) && r.CenterX >= left && r.CenterX <= right && r.CenterY >= top && r.CenterY <= bottom)
             {
                 if (covers.Any(c => c.Contains(r))) hidden++;
+                // Un "Other" que solo envuelve a su texto (mismo label y recuadro que un hijo) repetía cada línea: en el PDF de
+                // QuickLook salía todo dos veces. Queda el hijo; si el Other trae un name propio (AutomationId), se conserva.
+                else if (type == "Other" && (string?)e.Attribute("label") is { Length: > 0 } wrapped &&
+                         (Name(e) == "" || Name(e) == wrapped) &&
+                         e.Elements().Any(c => (string?)c.Attribute("label") == wrapped && RectOf(c) == r)) { }
                 else
                 {
-                    var name = Name(e).ReplaceLineEndings("\\n");
-                    // Un texto de varias líneas ("¿Crear nueva versión?\n\nSin versiones...") partía la línea del elemento:
-                    // se escribe \n para que siga siendo un elemento por línea.
-                    var label = ((string?)e.Attribute("label") ?? "").ReplaceLineEndings("\\n");
-                    var value = ((string?)e.Attribute("value") ?? "").ReplaceLineEndings("\\n");
+                    var name = Printable(Name(e));
+                    var rawLabel = (string?)e.Attribute("label") ?? "";
+                    var label = Printable(rawLabel);
+                    var value = Printable((string?)e.Attribute("value") ?? "");
                     var line = new StringBuilder(type);
                     if (label != "") line.Append($" \"{label}\"");
                     if (name != "" && name != label) line.Append($" name=\"{name}\"");
@@ -589,6 +593,8 @@ public static class IosTools
                     // DevExpress dibuja el texto de validación ("El producto es necesario.") sin exponerlo: solo queda el ícono.
                     if (type == "Image" && (name + label).Contains("error", StringComparison.OrdinalIgnoreCase))
                         line.Append(" (ícono de error: su mensaje quizá solo se ve en ios_screenshot)");
+                    if (rawLabel != "" && rawLabel.All(c => IsIconGlyph(c) || char.IsWhiteSpace(c)))
+                        line.Append(" (ícono de una fuente de íconos: mira cuál es en ios_screenshot)");
 
                     // Regla 3: iOS a veces repite elementos idénticos.
                     if (seen.Add(line.ToString())) lines.Add(line.ToString());
@@ -599,6 +605,20 @@ public static class IosTools
                 Visit(child, Math.Max(left, r.X), Math.Max(top, r.Y), Math.Min(right, r.X + r.W), Math.Min(bottom, r.Y + r.H), covers);
         }
     }
+
+    /// <summary>Texto en una sola línea y legible. Un texto de varias líneas ("¿Crear nueva versión?\n\nSin versiones...")
+    /// partía la línea del elemento: se escribe \n. Las fuentes de íconos (Syncfusion, Material...) usan caracteres de uso
+    /// privado que se veían como "" (visor de "Firmar Pdf"): se escriben como .</summary>
+    static string Printable(string s)
+    {
+        s = s.ReplaceLineEndings("\\n");
+        if (!s.Any(IsIconGlyph)) return s;
+        var sb = new StringBuilder();
+        foreach (var c in s) sb.Append(IsIconGlyph(c) ? $"\\u{(int)c:X4}" : c);
+        return sb.ToString();
+    }
+
+    static bool IsIconGlyph(char c) => c is >= '' and <= '';
 
     static string Type(XElement e) => ((string?)e.Attribute("type") ?? e.Name.LocalName).Replace("XCUIElementType", "");
 
