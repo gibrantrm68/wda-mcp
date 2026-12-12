@@ -250,7 +250,11 @@ public static class IosTools
         else id = await ActiveIdAsync(wda, ct)
             ?? throw new McpException("Ningún campo tiene el foco: da name/label del campo, o tócalo antes con ios_tap.");
 
-        if (clear) await wda.SessionAsync(HttpMethod.Post, $"/element/{id}/clear", new JsonObject(), ct);
+        // No /clear de WDA: reintenta hasta 3 veces mientras el campo no quede vacío, y un numérico que vuelve a "0" cuesta
+        // 2 s (Cantidad, Personas). La misma secuencia que teclea WDA, una sola vez: retroceso + suprimir por carácter
+        // borra a ambos lados del cursor.
+        if (clear && (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() is { Length: > 0 } old)
+            await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(string.Concat(Enumerable.Repeat("\b\u007F", old.Length))) }, ct);
         if (text != "") await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(text) }, ct);
 
         var value = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
