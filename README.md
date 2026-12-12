@@ -76,8 +76,8 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 | `ios_status` | Estado de WDA, app en primer plano, si el iPhone está bloqueado (`locked`) y settings de la sesión. Úsala primero. |
 | `ios_screenshot` | Captura PNG escalada a **puntos** de iOS: un píxel = un punto, así que sus coordenadas sirven tal cual para tocar. Si sale toda negra (pantalla apagada o bloqueada), lo avisa. |
 | `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`, con marcas `(foco)`, `(deshabilitado)` y `placeholder="..."`. Si hay una alerta de iOS abierta, la muestra arriba con sus botones. |
-| `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible: primero exacto, luego parcial). Solo toca elementos que estén en pantalla. |
-| `ios_swipe` | Desliza de (x1,y1) a (x2,y2). ~300 ms = scroll con inercia; 800–1500 ms = arrastre preciso. |
+| `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible: primero exacto, luego parcial). Solo toca elementos que estén en pantalla y se vean (no recortados por su scroll). `double_tap` hace doble toque. |
+| `ios_swipe` | Desliza de (x1,y1) a (x2,y2). ~300 ms = scroll con inercia; 800–1500 ms = arrastre preciso. Avisa si iOS tomó el gesto (Centro de notificaciones, pantalla de inicio). |
 | `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. |
 | `ios_picker` | Gira las ruedas de un selector de fecha/hora/lista (las líneas `PickerWheel` del árbol) a los textos dados, de izquierda a derecha. Avisa si una rueda no llegó o si iOS la ajustó (día 31 en noviembre). |
 | `ios_hide_keyboard` | Cierra el teclado con su tecla de confirmar (aceptar/Done) o, en teclados numéricos, campos de varias líneas y selectores de ruedas, con el botón ✓ de su barra. |

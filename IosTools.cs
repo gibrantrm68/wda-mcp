@@ -164,6 +164,7 @@ public static class IosTools
         [Description("Y en puntos.")] double? y = null,
         [Description("Accessibility id exacto (AutomationId en MAUI).")] string? name = null,
         [Description("Texto visible del elemento; basta con una parte.")] string? label = null,
+        [Description("true = doble toque (dos toques a 50 ms), para lo que la app abre con doble toque. Dos ios_tap seguidos NO sirven: llegan con segundos de diferencia.")] bool double_tap = false,
         CancellationToken ct = default)
     {
         var target = "coordenadas";
@@ -176,9 +177,11 @@ public static class IosTools
         if (x is null || y is null) throw new McpException("Da x e y, o name, o label.");
         int px = (int)Math.Round(x.Value), py = (int)Math.Round(y.Value);   // W3C exige enteros
 
-        // Dedo: va a (x,y), baja, espera 50 ms (un toque real no dura 0 ms) y sube.
-        await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up);
-        return $"Toqué {target} en ({px},{py}).";
+        // Dedo: va a (x,y), baja, espera 50 ms (un toque real no dura 0 ms) y sube. Doble: otro igual 50 ms después, en la
+        // MISMA secuencia (flujo 04: abre la Bitácora del detalle; probado en vivo).
+        if (double_tap) await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up, Pause(50), Down, Pause(50), Up);
+        else await FingerAsync(wda, ct, Move(px, py, 0), Down, Pause(50), Up);
+        return $"{(double_tap ? "Hice doble toque en" : "Toqué")} {target} en ({px},{py}).";
     }
 
     [McpServerTool(Name = "ios_swipe")]
@@ -186,7 +189,10 @@ public static class IosTools
                  "(para ver lo de abajo: de abajo hacia arriba). duration_ms: ~300 = scroll normal con inercia; 800-1500 = arrastre lento y preciso, sin inercia. " +
                  "FILAS DE LISTAS/GRIDS: un swipe horizontal CORTO (~150-180 pt) solo REVELA las acciones ocultas de la fila; uno LARGO (casi todo el ancho) " +
                  "puede EJECUTAR la acción directamente (full swipe). Para descubrir acciones usa el corto y luego ios_ui_tree. " +
-                 "El árbol nunca anuncia gestos: si un swipe no produce cambios, prueba otra variante (más corto, otro punto de inicio) antes de concluir que no hay.")]
+                 "El árbol nunca anuncia gestos: si un swipe no produce cambios, prueba otra variante (más corto, otro punto de inicio) antes de concluir que no hay. " +
+                 "BORDES: no empieces a menos de ~60 pt del borde de arriba ni ~40 del de abajo; iOS usa esos gestos (Centro de notificaciones, " +
+                 "ir al inicio). Para cerrar una hoja que sube desde abajo, toca con ios_tap el fondo oscuro por coordenadas, ENCIMA de la hoja " +
+                 "(no por name=PopoverDismissRegion: su centro puede caer sobre la hoja); deslizarla hacia abajo puede dejarla a media altura.")]
     public static async Task<string> Swipe(WdaClient wda,
         [Description("X inicial en puntos.")] double x1,
         [Description("Y inicial en puntos.")] double y1,
@@ -199,7 +205,13 @@ public static class IosTools
         // Apoyar, quedarse quieto 100 ms (si arranca a moverse en el mismo instante, algunos controles no reconocen
         // el inicio del arrastre), moverse en duration_ms y levantar.
         await FingerAsync(wda, ct, Move(ax, ay, 0), Down, Pause(100), Move(bx, by, duration_ms), Up);
-        return $"Deslicé de ({ax},{ay}) a ({bx},{by}) en {duration_ms} ms.";
+        var result = $"Deslicé de ({ax},{ay}) a ({bx},{by}) en {duration_ms} ms.";
+        // Bajar desde y=58 (barra de estado de 48 pt) abrió el Centro de notificaciones en vivo; subir desde el borde de abajo
+        // manda al inicio. Si la app perdió el frente, decirlo (~0.16 s): si no, Claude sigue como si nada.
+        if ((await wda.GetAsync("/wda/activeAppInfo", ct))?["bundleId"]?.ToString() == "com.apple.springboard")
+            result += " OJO: ahora está al frente com.apple.springboard: iOS tomó el gesto (Centro de notificaciones, Control o pantalla de inicio). " +
+                      "Para volver, desliza desde el borde contrario o usa ios_launch_app con el bundle de tu app.";
+        return result;
     }
 
     [McpServerTool(Name = "ios_input_text")]
