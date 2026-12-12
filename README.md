@@ -90,7 +90,7 @@ Las cuatro primeras son de solo lectura (`readOnlyHint`); las que actúan sobre 
 ## Decisiones de diseño
 
 - **Gestos con W3C Actions** (`POST /session/{id}/actions`, `origin: viewport`). Nunca `/wda/tap`, que ya no existe en WDA 13.
-- **Búsqueda con `accessibility id` y `predicate string`** (`label == '...'` y, si no hay, `label CONTAINS '...'`). De todas las coincidencias se usa la primera cuyo centro esté en pantalla (por ejemplo, un calendario trae también los días de los meses vecinos, fuera de pantalla).
+- **Búsqueda con `accessibility id` y `predicate string`** (`label == '...'` y, si no hay, `label CONTAINS '...'`). De todas las coincidencias se usa la primera cuyo centro esté en pantalla (por ejemplo, un calendario trae también los días de los meses vecinos, fuera de pantalla) y que WDA marque `visible`: un campo que quedó bajo un encabezado fijo o fuera del área de su lista sigue "en pantalla", pero el toque caería en otra cosa. Si ninguna se ve, el error dice hacia dónde deslizar.
 - **Settings de sesión:** `waitForIdleTimeout = 0`, porque una app con animaciones nunca se queda "quieta", y `snapshotMaxDepth = 50`, porque MAUI anida unos 29 niveles y con 15 se perdía todo el contenido.
 - **`ios_ui_tree` no pide el atributo `visible`:** calcularlo es lo caro en WDA (31 s contra 0.7 s en una pantalla de calendario). La visibilidad se deduce de las posiciones:
   1. Un contenedor de 0×0 oculta todo su contenido.
@@ -108,6 +108,7 @@ Las cuatro primeras son de solo lectura (`readOnlyHint`); las que actúan sobre 
 - La detección de overlays asume que una capa con contenido es opaca en todo su recuadro: un contenedor transparente de pantalla completa con algo pequeño (por ejemplo un toast) ocultaría la página de más. Confírmalo con `ios_screenshot`.
 - Con código de bloqueo, `/wda/unlock` enciende la pantalla pero no la desbloquea; para pruebas largas conviene poner el bloqueo automático en "Nunca".
 - Con el teclado abierto, tocar etiquetas no siempre lo cierra: usa `ios_hide_keyboard`. `ios_tap` se niega a tocar lo que quede debajo del teclado o de un selector de ruedas, con su barra (el toque caería en una tecla).
+- Los mensajes de validación de DevExpress ("El producto es necesario.") se dibujan sin exponerse: el árbol solo trae su ícono, marcado como ícono de error. Léelos con `ios_screenshot`.
 - Íconos sin texto accesible (por ejemplo un filtro hecho con una imagen) no salen en `ios_ui_tree` o salen sin nombre: tócalos por coordenadas de `ios_screenshot`.
 - Listas y carruseles virtualizados no cargan lo que está fuera de pantalla: no existe en el árbol hasta que deslizas.
 - WDA no responde un toque hasta que la app lo procesa: si la app arma una pantalla pesada en el hilo principal, el toque tarda (13-19 s vistos en una app MAUI Debug). Si pasa de 30 s, el error lo dice y pide revisar con `ios_ui_tree` antes de repetir.
