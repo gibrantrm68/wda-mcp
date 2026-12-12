@@ -228,13 +228,18 @@ public static class IosTools
             if (gone && id is null) return (true, $"Ya no está {what} ({secs}).");
             if (!gone && id is not null)
             {
-                var label = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/label", ct: ct))?.ToString();
-                var name = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/name", ct: ct))?.ToString();
-                var r = await RectAsync(wda, id, ct);
-                var (sw, sh) = await ScreenAsync(wda, ct);
-                var off = r.CenterX < 0 || r.CenterX > sw || r.CenterY < 0 || r.CenterY > sh ? " (fuera de pantalla: desliza para verlo)" : "";
-                return (true, $"Apareció{(name is { Length: > 0 } && name != label ? $" name={name}" : "")} \"{Printable(label ?? "")}\" " +
-                              $"@{r.X:0},{r.Y:0},{r.W:0},{r.H:0}{off} a los {secs}.");
+                // Un aviso de 2-4 s puede cerrarse mientras lo leemos (~1 s): ya apareció, no es un error.
+                try
+                {
+                    var label = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/label", ct: ct))?.ToString();
+                    var name = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/name", ct: ct))?.ToString();
+                    var r = await RectAsync(wda, id, ct);
+                    var (sw, sh) = await ScreenAsync(wda, ct);
+                    var off = r.CenterX < 0 || r.CenterX > sw || r.CenterY < 0 || r.CenterY > sh ? " (fuera de pantalla: desliza para verlo)" : "";
+                    return (true, $"Apareció{(name is { Length: > 0 } && name != label ? $" name={name}" : "")} \"{Printable(label ?? "")}\" " +
+                                  $"@{r.X:0},{r.Y:0},{r.W:0},{r.H:0}{off} a los {secs}.");
+                }
+                catch (WdaException) { return (true, $"Apareció {what} a los {secs}, pero se cerró antes de poder leer su texto."); }
             }
             if (clock.Elapsed.TotalSeconds >= timeoutS)
                 return (false, gone ? $"{what} seguía ahí tras {timeoutS} s." : $"No apareció {what} en {timeoutS} s.");
