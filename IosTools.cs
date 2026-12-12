@@ -133,7 +133,8 @@ public static class IosTools
                  "Omite lo que está fuera de pantalla y lo TAPADO por popups, sheets, listas desplegables o el teclado " +
                  "(la cabecera dice cuántos se omitieron); el teclado abierto aparece como una sola línea Keyboard. " +
                  "Es una foto del instante: si ves un ActivityIndicator (\"In progress\") o esperabas un cambio que aún no aparece " +
-                 "(listas de sugerencias, cargas, animaciones), vuelve a llamarla. Si algo no cuadra, confírmalo con ios_screenshot. " +
+                 "(listas de sugerencias, cargas, animaciones), espera lo que buscas con ios_wait y luego vuelve a llamarla. " +
+                 "Si algo no cuadra, confírmalo con ios_screenshot. " +
                  "Un selector de fecha/hora sale como líneas PickerWheel value=\"...\": cámbialo con ios_picker. " +
                  "Controles sin texto accesible (íconos, algunos botones) faltan o salen sin nombre (ej. Button @x,y,ancho,alto): " +
                  "si la captura muestra algo que aquí no aparece, tócalo con ios_tap en las coordenadas de la captura.")]
