@@ -105,7 +105,8 @@ public sealed class WdaClient(HttpClient http)
 }
 
 /// <summary>Error W3C devuelto por WDA. "Error" es el código estándar (ej. "invalid session id", "no such element").</summary>
-public sealed class WdaException(string error, string? message) : McpException($"WDA: {error}: {message}")
+// "Original error: ..." trae el árbol entero (visto: ~100 líneas en un stale element): al agente solo le sirve la primera frase.
+public sealed class WdaException(string error, string? message) : McpException($"WDA: {error}: {message?.Split(" Original error:")[0]}")
 {
     public string Error { get; } = error;
 }

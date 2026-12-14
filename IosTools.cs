@@ -144,6 +144,13 @@ public static class IosTools
         // Lo excluimos y deducimos la visibilidad por bounds en SummarizeTree.
         var xml = (await wda.SessionAsync(HttpMethod.Get, "/source?excluded_attributes=visible,accessible", ct: ct))?.GetValue<string>()
             ?? throw new McpException("WDA no devolvió el árbol de la pantalla.");
+        // A media transición (visto: al cerrar la alerta de inicio de sesión web) WDA toma a SpringBoard con el selector de
+        // apps y no la app que ya está al frente. Medio segundo después ya sale bien.
+        if (xml.Contains("name=\"AppSwitcherContentView\""))
+        {
+            await Task.Delay(700, ct);
+            xml = (await wda.SessionAsync(HttpMethod.Get, "/source?excluded_attributes=visible,accessible", ct: ct))?.GetValue<string>() ?? xml;
+        }
 
         // Campo con el foco (donde caería lo que se escriba). Sin foco WDA responde error: es normal.
         Rect? focused = null;
@@ -180,6 +187,11 @@ public static class IosTools
         }
         if (x is null || y is null) throw new McpException("Da x e y, o name, o label.");
         int px = (int)Math.Round(x.Value), py = (int)Math.Round(y.Value);   // W3C exige enteros
+        // Por coordenadas: una foto vieja de ios_ui_tree pudo no traer el teclado (visto: Ciudad, la sugerencia "SILAO" salió
+        // visible y el toque escribió una "v"). Para escribir está ios_input_text; un punto sobre el teclado es un error.
+        if (target == "coordenadas" && await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) is { Rect: var kb } && py >= kb.Y)
+            throw new McpException($"({px},{py}) cae sobre el teclado abierto (desde y={kb.Y}): tocaría una tecla. Lo que buscas está tapado: " +
+                                   "ciérralo con ios_hide_keyboard o, si es una sugerencia que la app dejó bajo el teclado, escribe otro texto para que la lista cambie.");
 
         // Dedo: va a (x,y), baja, espera 50 ms (un toque real no dura 0 ms) y sube. Doble: otro igual 50 ms después, en la
         // MISMA secuencia (flujo 04: abre la Bitácora del detalle; probado en vivo).
@@ -224,7 +236,8 @@ public static class IosTools
         {
             string? id;
             try { id = ElementId(await wda.SessionAsync(HttpMethod.Post, "/element", query, ct)); }
-            catch (WdaException e) when (e.Error == "no such element") { id = null; }
+            // "stale element reference": el elemento se fue justo mientras WDA lo buscaba (visto con gone=true en popup_guardar).
+            catch (WdaException e) when (e.Error is "no such element" or "stale element reference") { id = null; }
             var secs = $"{clock.Elapsed.TotalSeconds:0.0} s";
             if (gone && id is null) return (true, $"Ya no está {what} ({secs}).");
             if (!gone && id is not null)
@@ -286,7 +299,8 @@ public static class IosTools
                  "OJO: el teclado queda abierto y TAPA la mitad inferior de la pantalla (ios_ui_tree sigue listando lo de debajo); " +
                  "ciérralo con ios_hide_keyboard antes de tocar algo de abajo.")]
     public static async Task<string> InputText(WdaClient wda,
-        [Description("Texto a escribir (puede ser vacío con clear=true para solo borrar).")] string text,
+        [Description("Texto a escribir (puede ser vacío con clear=true para solo borrar). Para contraseñas usa \"$env:NOMBRE\": " +
+                     "wda-mcp escribe el valor de esa variable de entorno sin mostrarlo.")] string text,
         [Description("Accessibility id del campo (AutomationId en MAUI, ej. campo_cliente).")] string? name = null,
         [Description("Texto visible del campo; basta con una parte.")] string? label = null,
         [Description("Borrar el contenido actual antes de escribir.")] bool clear = false,
@@ -319,9 +333,20 @@ public static class IosTools
         // borra a ambos lados del cursor.
         if (clear && (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() is { Length: > 0 } old)
             await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(string.Concat(Enumerable.Repeat("\b\u007F", old.Length))) }, ct);
-        if (text != "") await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(text) }, ct);
+        // Contraseñas: "$env:NOMBRE" se lee del entorno de wda-mcp, así el valor nunca pasa por el chat ni se devuelve.
+        var secret = text.StartsWith("$env:")
+            ? Environment.GetEnvironmentVariable(text[5..]) ?? throw new McpException(
+                $"wda-mcp no tiene la variable de entorno {text[5..]}: defínela antes de abrir Claude (o en el env del servidor MCP).")
+            : null;
+        if ((secret ?? text) != "") await wda.SessionAsync(HttpMethod.Post, "/wda/keys", new JsonObject { ["value"] = new JsonArray(secret ?? text) }, ct);
 
-        var value = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        var raw = (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        // Un campo vacío devuelve su placeholder como value (visto: "Usuario" tras borrar el login web).
+        var empty = raw == "";
+        try { empty |= raw == (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/placeholderValue", ct: ct))?.ToString(); }
+        catch (WdaException) { }
+        var value = secret is not null ? (raw.Length == secret.Length || raw == secret ? $"({raw.Length} caracteres, valor de {text})" : $"(OJO: {raw.Length} caracteres; {text} tiene {secret.Length})")
+                  : empty ? "(vacío)" : raw;
         // iOS suele desplazar la página para que el campo quede encima del teclado, pero no siempre: Ciudad (autocompletado
         // al fondo de Nuevo Cliente) quedó debajo, con sus sugerencias, y no había cómo verlas. Decirlo (~0.4 s).
         if (await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) is { Rect: var kb } && (await RectAsync(wda, id, ct)).CenterY >= kb.Y)
@@ -522,6 +547,8 @@ public static class IosTools
                          new JsonObject { ["using"] = "class name", ["value"] = "XCUIElementTypeButton" }, ct) as JsonArray ?? [])
                 buttons.Add(await RectAsync(wda, ElementId(b), ct));
         var what = view.Keyboard is not null ? "el teclado" : "el selector";
+        // Elegir una sugerencia de autocompletado cierra el teclado solo; si se pide a media animación, aún "existe" sin teclas.
+        if (buttons.Count == 0 && await InputViewAsync(wda, null, ct) is null) return "El teclado ya se estaba cerrando solo: quedó cerrado.";
         if (buttons.Count == 0)
             throw new McpException($"{what} no tiene tecla de confirmar ni barra con botón ✓. Mira ios_screenshot y toca lo que la app use para cerrarlo.");
 
