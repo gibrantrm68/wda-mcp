@@ -347,12 +347,61 @@ public static class IosTools
         catch (WdaException) { }
         var value = secret is not null ? (raw.Length == secret.Length || raw == secret ? $"({raw.Length} caracteres, valor de {text})" : $"(OJO: {raw.Length} caracteres; {text} tiene {secret.Length})")
                   : empty ? "(vacío)" : raw;
-        // iOS suele desplazar la página para que el campo quede encima del teclado, pero no siempre: Ciudad (autocompletado
-        // al fondo de Nuevo Cliente) quedó debajo, con sus sugerencias, y no había cómo verlas. Decirlo (~0.4 s).
-        if (await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) is { Rect: var kb } && (await RectAsync(wda, id, ct)).CenterY >= kb.Y)
-            return $"El campo ahora dice: \"{value}\". OJO: el campo quedó DEBAJO del teclado (la app no lo desplazó): no se ve, ni lo que " +
-                   "aparezca junto a él (sugerencias, errores). Puede ser un bug de la app; ciérralo con ios_hide_keyboard para ver el campo.";
-        return $"El campo ahora dice: \"{value}\"";
+        var done = $"El campo ahora dice: \"{value}\"";
+        // /wda/keys esconde el teclado y lo vuelve a subir en ~1.3 s; la app pierde el desplazamiento que hizo al enfocar y un
+        // campo del fondo queda debajo (visto en Ciudad de Nuevo Cliente; a mano no pasa). Mientras sube, WDA lo da en y = alto
+        // de la pantalla: hay que esperarlo para comparar, pero solo si el campo está en la mitad de abajo.
+        if (await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) is not { } kb) return done;
+        var rect = await RectAsync(wda, id, ct);
+        if (rect.CenterY <= kb.Rect.Y / 2) return done;
+        var (_, sh) = await ScreenAsync(wda, ct);
+        for (var i = 0; i < 5 && kb.Rect.Y >= sh; i++)
+        {
+            await Task.Delay(200, ct);
+            kb = await FirstAsync(wda, "XCUIElementTypeKeyboard", ct) ?? kb;
+        }
+        if (rect.CenterY < kb.Rect.Y || kb.Rect.Y >= sh) return done;
+        if (secret is null && !empty && await UncoverAsync(wda, kb, rect, sh, raw, ct) is { } now)
+            return now == raw ? $"{done} (había quedado bajo el teclado: lo volví a enfocar y ya se ve)"
+                : $"El campo ahora dice: \"{now}\". OJO: decía \"{raw}\", pero quedó bajo el teclado y cambió al volver a enfocarlo.";
+        return $"{done}. OJO: el campo quedó DEBAJO del teclado: no se ve, ni lo que aparezca junto a él (sugerencias, errores). " +
+               "Suele ser efecto de escribir por WDA, no un bug de la app: compruébalo a mano antes de reportarlo. Ciérralo con ios_hide_keyboard para ver el campo.";
+    }
+
+    /// <summary>Destapa un autocompletado que quedó bajo el teclado: lo cierra y vuelve a tocar el campo, y la app lo sube otra vez.
+    /// Volver a enfocar quita el filtro de la lista (salen todas las opciones); escribir y borrar una "a" TOCANDO las teclas
+    /// la filtra de nuevo sin esconder el teclado. Devuelve el valor final, o null si no se pudo.</summary>
+    static async Task<string?> UncoverAsync(WdaClient wda, (string Id, Rect Rect) keyboard, Rect field, double screenHeight, string text, CancellationToken ct)
+    {
+        Task TapAsync(Rect r) => FingerAsync(wda, ct, Move((int)Math.Round(r.CenterX), (int)Math.Round(r.CenterY), 0), Down, Pause(50), Up);
+        async Task<bool> KeyboardAsync(bool open)   // espera a que el teclado esté abierto o cerrado
+        {
+            for (var i = 0; i < 10; i++, await Task.Delay(200, ct))
+                if ((await FirstAsync(wda, "XCUIElementTypeKeyboard", ct))?.Rect.Y < screenHeight == open) return true;
+            return false;
+        }
+
+        // Solo con la tecla lupa: cerrar con aceptar/Return podría enviar un formulario. De arriba abajo: a, delete, lupa.
+        var keys = new List<Rect>();
+        foreach (var key in await wda.SessionAsync(HttpMethod.Post, $"/element/{keyboard.Id}/elements", new JsonObject
+                 {
+                     ["using"] = "predicate string", ["value"] = "name IN {'a','A','delete','Search','Buscar'}",
+                 }, ct) as JsonArray ?? [])
+            keys.Add(await RectAsync(wda, ElementId(key), ct));
+        if (keys.Count != 3) return null;
+        keys.Sort((p, q) => p.Y.CompareTo(q.Y));
+
+        await TapAsync(keys[2]);
+        if (!await KeyboardAsync(open: false)) return null;
+        await TapAsync(field);   // sin teclado el campo está donde quedó tapado
+        if (!await KeyboardAsync(open: true) || await ActiveIdAsync(wda, ct) is not { } id ||
+            (await RectAsync(wda, id, ct)).CenterY >= keyboard.Rect.Y) return null;   // la app no lo subió
+
+        async Task<string> ValueAsync() => (await wda.SessionAsync(HttpMethod.Get, $"/element/{id}/attribute/value", ct: ct))?.ToString() ?? "";
+        await TapAsync(keys[0]);
+        // Con el largo máximo la "a" no entra: borrar se llevaría una letra del texto.
+        if ((await ValueAsync()).Length > text.Length) await TapAsync(keys[1]);
+        return await ValueAsync();
     }
 
     // Regla 3: todos los gestos son W3C Actions con UN dedo (pointer touch), coordenadas relativas a la pantalla.

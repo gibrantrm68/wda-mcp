@@ -78,7 +78,7 @@ Abre una sesión **nueva** de Claude Code y revisa con `/mcp` que aparezca conec
 | `ios_ui_tree` | Elementos **en pantalla**, uno por línea: `Tipo "label" name="..." value="..." @x,y,ancho,alto`, con marcas `(foco)`, `(deshabilitado)` y `placeholder="..."`. Si hay una alerta de iOS abierta, la muestra arriba con sus botones. |
 | `ios_tap` | Toca por coordenadas, por `name` (accessibility id / AutomationId) o por `label` (texto visible: primero exacto, luego parcial). Solo toca elementos que estén en pantalla y se vean (no recortados por su scroll). `double_tap` hace doble toque. `wait_for` espera en la misma llamada lo que debe salir después (pantalla, popup o un aviso de 2-4 s). |
 | `ios_swipe` | Desliza de (x1,y1) a (x2,y2). ~300 ms = scroll con inercia; 800–1500 ms = arrastre preciso. Avisa si iOS tomó el gesto (Centro de notificaciones, pantalla de inicio). |
-| `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. Avisa si el campo quedó debajo del teclado (la app no lo desplazó). Para contraseñas, `text: "$env:NOMBRE"` escribe el valor de esa variable de entorno sin que pase por el chat ni se devuelva. |
+| `ios_input_text` | Enfoca un campo (por `name`/`label`) o usa el enfocado, opcionalmente lo borra, escribe y devuelve el valor final. Si un autocompletado queda debajo del teclado, lo vuelve a enfocar para que se vean él y sus sugerencias; con otros campos solo avisa. Para contraseñas, `text: "$env:NOMBRE"` escribe el valor de esa variable de entorno sin que pase por el chat ni se devuelva. |
 | `ios_picker` | Gira las ruedas de un selector de fecha/hora/lista (las líneas `PickerWheel` del árbol) a los textos dados, de izquierda a derecha. Avisa si una rueda no llegó o si iOS la ajustó (día 31 en noviembre). |
 | `ios_hide_keyboard` | Cierra el teclado con su tecla de confirmar (aceptar/Done/Search) o, en teclados numéricos, campos de varias líneas y selectores de ruedas, con el botón ✓ de su barra. |
 | `ios_alert` | Responde una alerta (de iOS, como los permisos, o de la app) tocando el botón con ese texto. |
@@ -103,12 +103,18 @@ Las cuatro primeras son de solo lectura (`readOnlyHint`); las que actúan sobre 
 - **Alertas de iOS:** los permisos ("¿Permitir notificaciones?") son de SpringBoard, no de la app, así que no salen en `/source`. `ios_ui_tree` los consulta aparte con `/alert/text` y `/wda/alert/buttons`. Idea tomada de DeviceKit, igual que las marcas `(foco)`/`(deshabilitado)` y la detección de captura negra.
 - **Modo de prueba sin iPhone:** `wda-mcp.exe --summarize pantalla.xml` imprime lo que devolvería `ios_ui_tree` para un XML de `/source` guardado.
 - **Texto:** en MAUI el AutomationId lo lleva un contenedor que envuelve al campo real, y `/clear` sobre ese contenedor responde OK sin borrar nada. Por eso `ios_input_text` trabaja sobre el elemento enfocado (`/element/active`) y, después de tocar, espera a que el foco llegue al campo, porque iOS lo mueve con retraso.
+- **Campo bajo el teclado:** al escribir con `/wda/keys`, iOS esconde el teclado y lo vuelve a subir (~1.3 s), y la página pierde el desplazamiento que hizo al enfocar: un campo del fondo queda tapado. A mano no pasa (visto en una app MAUI con DevExpress, iOS 26): es efecto de la automatización. `ios_input_text` espera a que el teclado regrese para comparar (solo si el campo está en la mitad de abajo) y, si es un autocompletado (teclado con tecla lupa), cierra el teclado, vuelve a tocar el campo y escribe y borra una "a" **tocando las teclas**: sin eso la lista sale completa, sin filtrar. Suma 7-8 s, solo en ese caso. Lo que no sirvió:
+  - Escribir con `/element/{id}/value`: el mismo efecto que `/wda/keys`.
+  - Arrastrar la página: solo sube ~20 pt y cierra la lista.
+  - `/wda/element/{id}/scroll` con `toVisible`: arrastra sobre el teclado y escribe letras. `scrollTo` falla en iOS 26 y `/element/{id}/click` no destapa el campo.
+  - Volver a tocar el campo sin más: queda a la vista, pero la lista pierde el filtro.
 
 ## Limitaciones conocidas
 
 - La detección de overlays asume que una capa con contenido es opaca en todo su recuadro: un contenedor transparente de pantalla completa con algo pequeño (por ejemplo un toast) ocultaría la página de más. Confírmalo con `ios_screenshot`.
 - Con código de bloqueo, `/wda/unlock` enciende la pantalla pero no la desbloquea; para pruebas largas conviene poner el bloqueo automático en "Nunca".
 - Con el teclado abierto, tocar etiquetas no siempre lo cierra: usa `ios_hide_keyboard`. `ios_tap` se niega a tocar lo que quede debajo del teclado o de un selector de ruedas, con su barra (el toque caería en una tecla).
+- Un campo sin tecla lupa (texto simple, numérico, contraseña) que quede bajo el teclado al escribir se queda ahí y `ios_input_text` lo avisa: para destaparlo habría que cerrar el teclado con aceptar/Return, que en algunas apps envía el formulario.
 - Los mensajes de validación de DevExpress ("El producto es necesario.") se dibujan sin exponerse: el árbol solo trae su ícono, marcado como ícono de error. Léelos con `ios_screenshot`.
 - Íconos sin texto accesible (por ejemplo un filtro hecho con una imagen) no salen en `ios_ui_tree` o salen sin nombre: tócalos por coordenadas de `ios_screenshot`.
 - Listas y carruseles virtualizados no cargan lo que está fuera de pantalla: no existe en el árbol hasta que deslizas.
